@@ -61,15 +61,12 @@ const MOVE_COL_WIDTH = 116;
 const MOVE_COL_WIDTH_COMPACT = 44;
 
 /**
- * Current Move column width. Mirrors the CSS: compact on mobile
- * (body.is-mobile) or narrow windows, where the ↑/↓ buttons are hidden.
+ * Current Move column width. Arrows visibility is a user setting (not
+ * form-factor driven): with arrows it fits grip + ↑ + ↓, without them
+ * it shrinks to grip-only.
  */
-function moveColWidth(doc: Document): number {
-	const win = doc.defaultView;
-	const compact =
-		doc.body?.classList.contains("is-mobile") ||
-		(win?.matchMedia("(max-width: 767px)").matches ?? false);
-	return compact ? MOVE_COL_WIDTH_COMPACT : MOVE_COL_WIDTH;
+function moveColWidth(showArrows: boolean): number {
+	return showArrows ? MOVE_COL_WIDTH : MOVE_COL_WIDTH_COMPACT;
 }
 
 // ---------------------------------------------------------------------------
@@ -532,7 +529,11 @@ class DragReorderView extends BasesView {
 			const table = section.createEl("table", { cls: "bdr-table" });
 			const thead = table.createEl("thead");
 			const headRow = thead.createEl("tr");
-			headRow.createEl("th", { cls: "bdr-move-col", text: "Move" });
+			const moveTh = headRow.createEl("th", { cls: "bdr-move-col", text: "Move" });
+			if (!showArrows) {
+				moveTh.style.width = "48px";
+				moveTh.style.minWidth = "48px";
+			}
 			for (const prop of columns) {
 				headRow.createEl("th", { text: this.config.getDisplayName(prop) });
 			}
@@ -544,6 +545,10 @@ class DragReorderView extends BasesView {
 					attr: { "data-path": entry.file.path, "data-group": String(groupIndex) },
 				});
 				const moveCell = row.createEl("td", { cls: "bdr-move-cell" });
+				if (!showArrows) {
+					moveCell.style.width = "48px";
+					moveCell.style.minWidth = "48px";
+				}
 				const controls = moveCell.createDiv({ cls: "bdr-move-controls" });
 				const doc = controls.ownerDocument;
 				const grip = makeIconButton(doc, "bdr-btn bdr-grip", "grip-vertical", "Drag to reorder");
@@ -881,6 +886,7 @@ class TableReorderPatch extends Component {
 			this.restoreColumnWidths();
 			for (const el of new Set([this.view.containerEl, this.scopeEl])) {
 				el.classList.remove("bdr-pills-always", "bdr-col-mode");
+				el.style.removeProperty("--bdr-move-col-width");
 			}
 			this.scopeEl
 				.querySelectorAll(".bdr-pill, .bdr-move-td")
@@ -1071,7 +1077,7 @@ class TableReorderPatch extends Component {
 			scope.querySelector(".bases-thead"),
 			...Array.from(scope.querySelectorAll(".bases-table-container")),
 		].filter((el): el is HTMLElement => !!el);
-		const colWidth = moveColWidth(this.doc);
+		const colWidth = moveColWidth(this.plugin.settings.showArrows);
 		for (const el of targets) {
 			if (!el.classList.contains("bdr-col-widened")) {
 				const raw = el.style.width;
@@ -1134,13 +1140,13 @@ class TableReorderPatch extends Component {
 		if (!thead) return;
 		const existing = thead.querySelector(":scope > .bdr-move-td") as HTMLElement | null;
 		if (existing) {
-			existing.style.width = `${moveColWidth(this.doc)}px`;
+			existing.style.width = `${moveColWidth(this.plugin.settings.showArrows)}px`;
 			return;
 		}
 		const th = this.doc.createElement("div");
 		th.className = "bases-td bdr-move-td bdr-move-th";
 		th.style.setProperty("inset-inline-start", "0px");
-		th.style.width = `${moveColWidth(this.doc)}px`;
+		th.style.width = `${moveColWidth(this.plugin.settings.showArrows)}px`;
 		const header = this.doc.createElement("div");
 		header.className = "bases-table-header";
 		const label = this.doc.createElement("div");
@@ -1178,6 +1184,14 @@ class TableReorderPatch extends Component {
 		for (const el of new Set([container, scope])) {
 			el.classList.toggle("bdr-col-mode", columnMode);
 			el.classList.toggle("bdr-pills-always", style === "pill-always");
+			if (columnMode) {
+				el.style.setProperty(
+					"--bdr-move-col-width",
+					`${moveColWidth(this.plugin.settings.showArrows)}px`
+				);
+			} else {
+				el.style.removeProperty("--bdr-move-col-width");
+			}
 		}
 		if (columnMode) {
 			this.widenForColumn();
@@ -1215,7 +1229,7 @@ class TableReorderPatch extends Component {
 					cell.style.setProperty("inset-inline-start", "0px");
 					rowEl.insertBefore(cell, rowEl.firstChild);
 				}
-				cell.style.width = `${moveColWidth(this.doc)}px`;
+				cell.style.width = `${moveColWidth(this.plugin.settings.showArrows)}px`;
 				let wrap = cell.querySelector(":scope > .bdr-move-controls") as HTMLElement | null;
 				if (!wrap) {
 					wrap = this.doc.createElement("div");
@@ -1656,7 +1670,9 @@ class BasesDragReorderSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName("Show up/down buttons")
-			.setDesc("Show ↑ and ↓ buttons next to the drag grip (keyboard alternative to dragging).")
+			.setDesc(
+				"Show ↑ and ↓ buttons next to the drag grip, on every device. When off, the Move column shrinks to grip-only — useful on mobile to save horizontal space."
+			)
 			.addToggle((toggle) =>
 				toggle.setValue(this.plugin.settings.showArrows).onChange(async (value) => {
 					this.plugin.settings.showArrows = value;

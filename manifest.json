@@ -1,7 +1,7 @@
 {
 	"id": "bases-drag-reorder",
 	"name": "Drag to Reorder for Bases",
-	"version": "1.1.1",
+	"version": "1.2.0",
 	"minAppVersion": "1.10.0",
 	"description": "Drag rows to reorder notes in Obsidian Bases tables (Move grip with up/down buttons in the built-in table view, plus a dedicated drag-reorder view). Order is stored in a rank property or per-view.",
 	"author": "imed-ghomari",

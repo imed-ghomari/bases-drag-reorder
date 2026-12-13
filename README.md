@@ -55,7 +55,7 @@ Then enable **Drag to Reorder for Bases** under Settings → Community plugins.
 - **Built-in table: order storage** — rank property vs view-only.
 - **Rank property** — frontmatter key (default `rank`); the dedicated view can override per view.
 - **Move controls in built-in table** — `Hover pill`, `Always-visible pill`, or `Dedicated Move column` (a real first column in the native table; best for touch/mobile).
-- **Show up/down buttons** — keyboard/touch-friendly alternative to dragging (also: focus a grip and use `↑` / `↓` keys).
+- **Show up/down buttons** — ↑/↓ next to the grip on every device, or hide them (the Move column then shrinks to grip-only, which saves space on mobile). This is the keyboard/touch-friendly alternative to dragging (also: focus a grip and use `↑` / `↓` keys). The dedicated view has its own per-view version of this toggle.
 
 ## Limitations
 

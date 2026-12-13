@@ -221,40 +221,8 @@ tr.bdr-row.bdr-dragging {
 	background: var(--background-modifier-hover);
 }
 
-/* Compact (touch/narrow): grip only — arrows take too much space. */
-@media (max-width: 767px) {
-	:root {
-		--bdr-move-col-width: 44px;
-	}
-	.bdr-move-td .bdr-move-up,
-	.bdr-move-td .bdr-move-down,
-	.bdr-root .bdr-move-up,
-	.bdr-root .bdr-move-down {
-		display: none;
-	}
-	.bdr-move-col,
-	.bdr-move-cell {
-		width: 48px;
-		min-width: 48px;
-	}
-}
-
-body.is-mobile {
-	--bdr-move-col-width: 44px;
-}
-
-body.is-mobile .bdr-move-td .bdr-move-up,
-body.is-mobile .bdr-move-td .bdr-move-down,
-body.is-mobile .bdr-root .bdr-move-up,
-body.is-mobile .bdr-root .bdr-move-down {
-	display: none;
-}
-
-body.is-mobile .bdr-move-col,
-body.is-mobile .bdr-move-cell {
-	width: 48px;
-	min-width: 48px;
-}
+/* Arrow visibility is a user setting (applied in JS, incl. column
+   width), not form-factor driven — no CSS hiding here. */
 
 /* Frozen Move column in the dedicated view (native sticky cells). */
 .bdr-table .bdr-move-col {
