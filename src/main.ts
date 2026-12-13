@@ -874,7 +874,7 @@ class TableReorderPatch extends Component {
 			this.observer.disconnect();
 			this.observer = null;
 		}
-		if (this.injectRaf) this.win.cancelAnimationFrame(this.injectRaf);
+		if (this.injectRaf) this.win.clearTimeout(this.injectRaf);
 		if (this.refreshTimer) this.win.clearTimeout(this.refreshTimer);
 		this.refreshTimer = 0;
 		this.injectQueued = false;
@@ -891,6 +891,18 @@ class TableReorderPatch extends Component {
 			this.scopeEl
 				.querySelectorAll(".bdr-pill, .bdr-move-td")
 				.forEach((el) => el.remove());
+			this.scopeEl
+				.querySelectorAll(".bases-table-active-cell, .bases-table-selection")
+				.forEach((el) => {
+					const node = el as HTMLElement;
+					const applied = parseFloat(node.dataset.bdrColOffset ?? "") || 0;
+					const current = parseFloat(node.style.insetInlineStart);
+					if (applied && Number.isFinite(current)) {
+						node.style.insetInlineStart = `${current - applied}px`;
+					}
+					delete node.dataset.bdrColOffset;
+					delete node.dataset.bdrColOffsetValue;
+				});
 		} catch {
 			/* container may already be detached */
 		}
@@ -1124,6 +1136,37 @@ class TableReorderPatch extends Component {
 		});
 	}
 
+	/**
+	 * Bases positions its active-cell/selection overlays from native column
+	 * widths only, ignoring our shifted Move column. Offset their
+	 * inset-inline-start by the column width (and undo it when leaving
+	 * column mode), tracking what we applied so native re-renders that
+	 * reset the style are handled correctly.
+	 */
+	private adjustSelectionOverlays(): void {
+		const target =
+			this.moveStyle === "column" ? moveColWidth(this.plugin.settings.showArrows) : 0;
+		this.scopeEl
+			.querySelectorAll(".bases-table-active-cell, .bases-table-selection")
+			.forEach((el) => {
+				const node = el as HTMLElement;
+				const current = parseFloat(node.style.insetInlineStart);
+				if (!Number.isFinite(current)) return;
+				const applied = parseFloat(node.dataset.bdrColOffset ?? "") || 0;
+				const lastAdjusted = parseFloat(node.dataset.bdrColOffsetValue ?? "");
+				const base = current === lastAdjusted ? current - applied : current;
+				const desired = base + target;
+				if (desired !== current) node.style.insetInlineStart = `${desired}px`;
+				if (target > 0) {
+					node.dataset.bdrColOffset = String(target);
+					node.dataset.bdrColOffsetValue = String(desired);
+				} else {
+					delete node.dataset.bdrColOffset;
+					delete node.dataset.bdrColOffsetValue;
+				}
+			});
+	}
+
 	/** Keep the Move column frozen at the inline-start edge while the table scrolls horizontally. */
 	private updateFrozenColumn(): void {
 		if (this.moveStyle !== "column") return;
@@ -1261,6 +1304,7 @@ class TableReorderPatch extends Component {
 			if (this.pendingFocus) this.maybeRestoreFocus(controlsHost, item.entry.file.path);
 		}
 		if (columnMode) this.updateFrozenColumn();
+		this.adjustSelectionOverlays();
 	}
 
 	private maybeRestoreFocus(pill: HTMLElement, path: string): void {
@@ -1278,11 +1322,12 @@ class TableReorderPatch extends Component {
 	private scheduleInject(): void {
 		if (this.stopped || this.injectQueued) return;
 		this.injectQueued = true;
-		this.injectRaf = this.win.requestAnimationFrame(() => {
+		// Timer instead of rAF so injection also runs while the window is occluded.
+		this.injectRaf = this.win.setTimeout(() => {
 			this.injectQueued = false;
 			this.injectRaf = 0;
 			this.injectControls();
-		});
+		}, 16);
 	}
 
 	private registerContainerEvents(): void {
@@ -1295,6 +1340,12 @@ class TableReorderPatch extends Component {
 			if (!this.drag) this.scheduleInject();
 		});
 		this.registerDomEvent(win, "resize", () => this.scheduleInject());
+		// Keyboard navigation moves/resizes the active-cell overlay in the
+		// native handler; re-apply our column offset right after it. Use a
+		// timer, not rAF: rAF is throttled away when the window is occluded.
+		this.registerDomEvent(container, "keydown", () => {
+			this.win.setTimeout(() => this.adjustSelectionOverlays(), 30);
+		});
 
 		this.registerDomEvent(container, "pointerdown", (ev: PointerEvent) => {
 			const grip = (ev.target as HTMLElement | null)?.closest?.(".bdr-grip") as HTMLElement | null;
