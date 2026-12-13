@@ -441,7 +441,20 @@ class DragReorderView extends BasesView {
 
 	onDataUpdated(): void {
 		this.dataVersion++;
-		this.render();
+		try {
+			this.render();
+		} catch (error) {
+			console.error("[bases-drag-reorder] dedicated view render failed", error);
+			try {
+				this.rootEl.empty();
+				this.rootEl.createDiv({
+					cls: "bdr-empty",
+					text: "Drag to reorder view failed to render. See the developer console for details.",
+				});
+			} catch {
+				/* nothing more we can do */
+			}
+		}
 	}
 
 	/**
@@ -819,7 +832,11 @@ class TableReorderPatch extends Component {
 		this.marker = this.doc.createElement("div");
 		this.marker.className = "bdr-drop-marker";
 		this.marker.hidden = true;
-		this.doc.body.appendChild(this.marker);
+		try {
+			this.doc.body.appendChild(this.marker);
+		} catch {
+			/* detached marker is harmless; drop indicator just won't show */
+		}
 	}
 
 	private wrappedUpdate = (): void => {
@@ -828,7 +845,12 @@ class TableReorderPatch extends Component {
 			// Data changed underneath an in-progress drag: cancel it.
 			this.endDrag();
 		}
-		this.applyOrder();
+		try {
+			this.applyOrder();
+		} catch (error) {
+			console.warn("[bases-drag-reorder] applyOrder failed; rendering with native order.", error);
+		}
+		// Native render always runs, even if our ordering failed above.
 		this.originalUpdateFn.apply(this.view);
 		this.injectControls();
 	};
@@ -1239,11 +1261,22 @@ class TableReorderPatch extends Component {
 
 	private injecting = false;
 
+	private warnedInjectError = false;
+
 	private injectControls(): void {
 		if (this.injecting) return;
 		this.injecting = true;
 		try {
 			this.injectControlsInner();
+		} catch (error) {
+			// Never let patch failures break the native table render.
+			if (!this.warnedInjectError) {
+				this.warnedInjectError = true;
+				console.warn(
+					"[bases-drag-reorder] table injection failed; handles disabled for this view if it persists.",
+					error
+				);
+			}
 		} finally {
 			this.injecting = false;
 		}
@@ -1785,13 +1818,18 @@ export default class BasesDragReorderPlugin extends Plugin {
 	async onload(): Promise<void> {
 		await this.loadSettings();
 
-		const registered = this.registerBasesView(VIEW_TYPE_ID, {
-			name: "Drag reorder table",
-			icon: "grip-vertical",
-			factory: (controller: QueryController, containerEl: HTMLElement) =>
-				new DragReorderView(controller, containerEl, this),
-			options: () => viewOptions(this),
-		});
+		let registered = false;
+		try {
+			registered = this.registerBasesView(VIEW_TYPE_ID, {
+				name: "Drag reorder table",
+				icon: "grip-vertical",
+				factory: (controller: QueryController, containerEl: HTMLElement) =>
+					new DragReorderView(controller, containerEl, this),
+				options: () => viewOptions(this),
+			});
+		} catch (error) {
+			console.warn("[bases-drag-reorder] could not register dedicated view", error);
+		}
 		if (!registered) {
 			new Notice(
 				"Drag to Reorder for Bases: the dedicated view could not be registered (is the core Bases plugin enabled?). The built-in table handles may still work.",
@@ -1876,7 +1914,11 @@ export default class BasesDragReorderPlugin extends Plugin {
 				});
 
 				this.app.workspace.iterateAllLeaves((leaf) => {
-					this.attachExisting(leaf.view as unknown, new Set());
+					try {
+						this.attachExisting(leaf.view as unknown, new Set());
+					} catch (error) {
+						console.warn("[bases-drag-reorder] attachExisting failed for a leaf", error);
+					}
 				});
 			} catch (error) {
 				console.warn("[bases-drag-reorder] built-in table patch unavailable", error);
