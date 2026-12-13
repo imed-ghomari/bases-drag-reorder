@@ -1,0 +1,1553 @@
+import {
+	App,
+	BasesEntry,
+	BasesPropertyId,
+	BasesView,
+	Component,
+	Menu,
+	Notice,
+	Plugin,
+	PluginSettingTab,
+	Setting,
+	setIcon,
+	type BasesAllOptions,
+	type QueryController,
+} from "obsidian";
+import {
+	DEFAULT_RANK_PROPERTY,
+	OrderMode,
+	VIEW_ORDER_KEY,
+	movePath,
+	pathsEqual,
+	rankForIndex,
+	rankPropertyId,
+samePathSet,
+	sanitizeRankProperty,
+	signatureOf,
+	sortByRank,
+	sortBySavedOrder,
+	mergeGroupIntoSavedOrder,
+} from "./order";
+
+const VIEW_TYPE_ID = "bases-drag-reorder";
+
+interface BasesDragReorderSettings {
+	/** Default frontmatter property used to store manual order. */
+	rankProperty: string;
+	/** How the built-in table patch stores order. */
+	tableStorage: OrderMode;
+	/** Built-in table Move pill visibility. */
+	pillVisibility: "hover" | "always";
+	/** Show the up/down buttons next to the grip. */
+	showArrows: boolean;
+}
+
+const DEFAULT_SETTINGS: BasesDragReorderSettings = {
+	rankProperty: DEFAULT_RANK_PROPERTY,
+	tableStorage: "rank",
+	pillVisibility: "hover",
+	showArrows: true,
+};
+
+// ---------------------------------------------------------------------------
+// Small shared helpers
+// ---------------------------------------------------------------------------
+
+function entryPath(entry: BasesEntry): string {
+	return entry.file.path;
+}
+
+function numericValue(value: unknown): number {
+	if (!value) return Number.NaN;
+	const maybeData = (value as { data?: unknown }).data;
+	if (typeof maybeData === "number") return maybeData;
+	if (typeof maybeData === "string" && maybeData.trim() !== "") {
+		const parsed = Number(maybeData);
+		if (Number.isFinite(parsed)) return parsed;
+	}
+	const text = String(value).trim();
+	if (!text) return Number.NaN;
+	const parsed = Number(text);
+	return Number.isFinite(parsed) ? parsed : Number.NaN;
+}
+
+function entryRank(entry: BasesEntry, rankProp: string): number {
+	try {
+		return numericValue(entry.getValue(rankPropertyId(rankProp) as BasesPropertyId));
+	} catch {
+		return Number.NaN;
+	}
+}
+
+function savedViewOrder(config: { get: (key: string) => unknown }): string[] {
+	const value = config.get(VIEW_ORDER_KEY);
+	return Array.isArray(value) ? value.filter((p): p is string => typeof p === "string") : [];
+}
+
+function planGroupMove(
+	entries: BasesEntry[],
+	source: string,
+	target: string,
+	after: boolean
+): { newPaths: string[]; orderedEntries: BasesEntry[] } | null {
+	const paths = entries.map(entryPath);
+	const newPaths = movePath(paths, source, target, after);
+	if (!newPaths) return null;
+	const byPath = new Map(entries.map((e) => [e.file.path, e]));
+	const orderedEntries = newPaths
+		.map((p) => byPath.get(p))
+		.filter((e): e is BasesEntry => !!e);
+	return { newPaths, orderedEntries };
+}
+
+function sortGroupEntries(
+	entries: BasesEntry[],
+	mode: OrderMode,
+	rankProp: string,
+	config: { get: (key: string) => unknown },
+	optimisticPaths?: string[]
+): BasesEntry[] {
+	if (optimisticPaths && samePathSet(optimisticPaths, entries.map(entryPath))) {
+		const byPath = new Map(entries.map((e) => [e.file.path, e]));
+		return optimisticPaths
+			.map((p) => byPath.get(p))
+			.filter((e): e is BasesEntry => !!e);
+	}
+	if (mode === "view") {
+		return sortBySavedOrder(entries, entryPath, savedViewOrder(config));
+	}
+	return sortByRank(entries, (e) => entryRank(e, rankProp));
+}
+
+async function writeRanks(
+	app: App,
+	entriesInOrder: BasesEntry[],
+	rankProp: string
+): Promise<{ written: number; skipped: number }> {
+	let written = 0;
+	let skipped = 0;
+	for (let i = 0; i < entriesInOrder.length; i++) {
+		const file = entriesInOrder[i].file;
+		if (file.extension !== "md") {
+			skipped++;
+			continue;
+		}
+		const desired = rankForIndex(i);
+		if (entryRank(entriesInOrder[i], rankProp) === desired) continue;
+		try {
+			await app.fileManager.processFrontMatter(file, (frontmatter) => {
+				frontmatter[rankProp] = desired;
+			});
+			written++;
+		} catch (error) {
+			console.error(`[bases-drag-reorder] could not write rank to ${file.path}`, error);
+			skipped++;
+		}
+	}
+	return { written, skipped };
+}
+
+async function clearRanks(
+	app: App,
+	entries: BasesEntry[],
+	rankProp: string
+): Promise<{ cleared: number; skipped: number }> {
+	let cleared = 0;
+	let skipped = 0;
+	for (const entry of entries) {
+		const file = entry.file;
+		if (file.extension !== "md") {
+			skipped++;
+			continue;
+		}
+		const existing = app.metadataCache.getFileCache(file)?.frontmatter?.[rankProp];
+		if (existing === undefined) continue;
+		try {
+			await app.fileManager.processFrontMatter(file, (frontmatter) => {
+				delete frontmatter[rankProp];
+			});
+			cleared++;
+		} catch (error) {
+			console.error(`[bases-drag-reorder] could not clear rank on ${file.path}`, error);
+			skipped++;
+		}
+	}
+	return { cleared, skipped };
+}
+
+async function persistGroupOrder(options: {
+	app: App;
+	mode: OrderMode;
+	rankProp: string;
+	config: { get: (key: string) => unknown; set: (key: string, value: unknown) => void };
+	allPaths: string[];
+	orderedEntries: BasesEntry[];
+	newPaths: string[];
+}): Promise<void> {
+	const { app, mode, rankProp, config, allPaths, orderedEntries, newPaths } = options;
+	if (mode === "rank") {
+		const result = await writeRanks(app, orderedEntries, rankProp);
+		if (result.skipped > 0) {
+			new Notice(
+				`Drag to Reorder: ${result.skipped} file(s) could not store a rank (rank order only works for Markdown files).`,
+				6000
+			);
+		}
+		return;
+	}
+	const merged = mergeGroupIntoSavedOrder(savedViewOrder(config), allPaths, newPaths);
+	config.set(VIEW_ORDER_KEY, merged);
+}
+
+function makeIconButton(
+	doc: Document,
+	cls: string,
+	icon: string,
+	label: string
+): HTMLButtonElement {
+	const button = doc.createElement("button");
+	button.type = "button";
+	button.className = cls;
+	button.title = label;
+	button.setAttribute("aria-label", label);
+	setIcon(button, icon);
+	return button;
+}
+
+function findScroller(start: HTMLElement): HTMLElement | null {
+	let el: HTMLElement | null = start;
+	const view = start.ownerDocument.defaultView;
+	while (el && el !== start.ownerDocument.body) {
+		if (view && el.scrollHeight > el.clientHeight + 4) {
+			const style = view.getComputedStyle(el);
+			if (style.overflowY === "auto" || style.overflowY === "scroll") return el;
+		}
+		el = el.parentElement;
+	}
+	return null;
+}
+
+function scrollNearEdge(scroller: HTMLElement | null, x: number, y: number): void {
+	if (!scroller) return;
+	const rect = scroller.getBoundingClientRect();
+	if (x < rect.left || x > rect.right) return;
+	if (y >= rect.top && y < rect.top + 30) scroller.scrollTop -= 14;
+	else if (y <= rect.bottom && y > rect.bottom - 30) scroller.scrollTop += 14;
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated drag-reorder view (real Move column, like the promo screenshot)
+// ---------------------------------------------------------------------------
+
+interface DragState {
+	sourcePath: string;
+	groupIndex: number;
+	pointerId: number;
+	startX: number;
+	startY: number;
+	lastX: number;
+	lastY: number;
+	gripEl: HTMLElement;
+	scroller: HTMLElement | null;
+	targetPath: string | null;
+	targetRow: HTMLElement | null;
+	after: boolean;
+	raf: number;
+	win: Window;
+}
+
+class DragReorderView extends BasesView {
+	type: string = VIEW_TYPE_ID;
+
+	private rootEl: HTMLElement;
+	private scrollerEl: HTMLElement;
+	private plugin: BasesDragReorderPlugin;
+	private drag: DragState | null = null;
+	private optimistic = new Map<string, string[]>();
+	private focusAfterRender: string | null = null;
+
+	constructor(controller: QueryController, containerEl: HTMLElement, plugin: BasesDragReorderPlugin) {
+		super(controller);
+		this.plugin = plugin;
+		this.scrollerEl = containerEl;
+		this.rootEl = containerEl.createDiv({ cls: "bdr-root" });
+		this.registerRootEvents();
+	}
+
+	private get mode(): OrderMode {
+		return this.config.get("mode") === "view" ? "view" : "rank";
+	}
+
+	private get rankProp(): string {
+		const value = this.config.get("rankProperty");
+		const raw = typeof value === "string" && value.trim() ? value : this.plugin.settings.rankProperty;
+		return sanitizeRankProperty(raw);
+	}
+
+	private get showArrows(): boolean {
+		const value = this.config.get("showArrows");
+		return typeof value === "boolean" ? value : this.plugin.settings.showArrows;
+	}
+
+	private get showHint(): boolean {
+		const value = this.config.get("showHint");
+		return typeof value === "boolean" ? value : true;
+	}
+
+	private registerRootEvents(): void {
+		const root = this.rootEl;
+		const win = (root.ownerDocument.defaultView ?? window) as Window;
+
+		this.registerDomEvent(root, "pointerdown", (ev: PointerEvent) => {
+			const grip = (ev.target as HTMLElement | null)?.closest?.(".bdr-grip") as HTMLElement | null;
+			if (!grip || !root.contains(grip) || ev.button !== 0) return;
+			const row = grip.closest("tr.bdr-row") as HTMLElement | null;
+			if (!row?.dataset.path) return;
+			ev.preventDefault();
+			this.drag = {
+				sourcePath: row.dataset.path,
+				groupIndex: Number(row.dataset.group ?? 0),
+				pointerId: ev.pointerId,
+				startX: ev.clientX,
+				startY: ev.clientY,
+				lastX: ev.clientX,
+				lastY: ev.clientY,
+				gripEl: grip,
+				scroller: findScroller(root) ?? this.scrollerEl,
+				targetPath: null,
+				targetRow: null,
+				after: false,
+				raf: 0,
+				win,
+			};
+			try {
+				grip.setPointerCapture(ev.pointerId);
+			} catch {
+				/* pointer capture is best-effort */
+			}
+			row.classList.add("bdr-dragging");
+			grip.classList.add("is-dragging");
+			this.drag.raf = win.requestAnimationFrame(() => this.trackDrag());
+		});
+
+		this.registerDomEvent(win, "pointermove", (ev: PointerEvent) => {
+			if (!this.drag || ev.pointerId !== this.drag.pointerId) return;
+			this.drag.lastX = ev.clientX;
+			this.drag.lastY = ev.clientY;
+			this.updateDropTarget(ev.clientX, ev.clientY);
+		});
+		this.registerDomEvent(win, "pointerup", (ev: PointerEvent) => {
+			if (!this.drag || ev.pointerId !== this.drag.pointerId) return;
+			const { sourcePath, groupIndex, targetPath, after } = this.drag;
+			this.updateDropTarget(ev.clientX, ev.clientY);
+			const finalTarget = this.drag?.targetPath ?? targetPath;
+			const finalAfter = this.drag?.after ?? after;
+			this.endDrag();
+			if (finalTarget) void this.commitMove(groupIndex, sourcePath, finalTarget, finalAfter, null);
+		});
+		this.registerDomEvent(win, "pointercancel", () => this.endDrag());
+		this.registerDomEvent(win, "blur", () => this.endDrag());
+		this.registerDomEvent(win, "keydown", (ev: KeyboardEvent) => {
+			if (this.drag && ev.key === "Escape") {
+				ev.preventDefault();
+				this.endDrag();
+			}
+		});
+
+		this.registerDomEvent(root, "click", (ev: MouseEvent) => {
+			const target = ev.target as HTMLElement | null;
+			if (!target) return;
+			const up = target.closest(".bdr-move-up") as HTMLElement | null;
+			const down = target.closest(".bdr-move-down") as HTMLElement | null;
+			if (up || down) {
+				const row = (up ?? down)?.closest("tr.bdr-row") as HTMLElement | null;
+				if (!row?.dataset.path) return;
+				ev.preventDefault();
+				const dir = up ? -1 : 1;
+				this.moveByOne(Number(row.dataset.group ?? 0), row.dataset.path, dir, up ? "up" : "down");
+				return;
+			}
+			const link = target.closest("a.bdr-file-link") as HTMLElement | null;
+			if (link) {
+				const row = link.closest("tr.bdr-row") as HTMLElement | null;
+				const path = row?.dataset.path;
+				if (!path) return;
+				ev.preventDefault();
+				const newLeaf = ev.shiftKey ? "split" : ev.metaKey || ev.ctrlKey ? "tab" : false;
+				void this.app.workspace.openLinkText(path, "", newLeaf);
+			}
+		});
+
+		this.registerDomEvent(root, "keydown", (ev: KeyboardEvent) => {
+			const grip = (ev.target as HTMLElement | null)?.closest?.(".bdr-grip") as HTMLElement | null;
+			if (!grip || !["ArrowUp", "ArrowDown"].includes(ev.key)) return;
+			const row = grip.closest("tr.bdr-row") as HTMLElement | null;
+			if (!row?.dataset.path) return;
+			ev.preventDefault();
+			const upKey = ev.key === "ArrowUp";
+			this.moveByOne(
+				Number(row.dataset.group ?? 0),
+				row.dataset.path,
+				upKey ? -1 : 1,
+				this.showArrows ? (upKey ? "up" : "down") : "grip"
+			);
+		});
+
+		this.registerDomEvent(root, "contextmenu", (ev: MouseEvent) => {
+			const cell = (ev.target as HTMLElement | null)?.closest?.(".bdr-move-cell");
+			if (!cell || !root.contains(cell)) return;
+			const row = cell.closest("tr.bdr-row") as HTMLElement | null;
+			if (!row?.dataset.path) return;
+			ev.preventDefault();
+			const groupIndex = Number(row.dataset.group ?? 0);
+			new Menu()
+				.addItem((item) =>
+					item
+						.setTitle("Reset manual order for this group")
+						.setIcon("rotate-ccw")
+						.onClick(() => void this.resetGroup(groupIndex))
+				)
+				.addItem((item) =>
+					item
+						.setTitle("Reset manual order for the whole view")
+						.setIcon("rotate-ccw")
+						.onClick(() => void this.resetAll())
+				)
+				.showAtMouseEvent(ev);
+		});
+	}
+
+	onDataUpdated(): void {
+		this.render();
+	}
+
+	private columns(): BasesPropertyId[] {
+		let order = this.config.getOrder();
+		if (!order || order.length === 0) order = (this.data?.properties ?? []) as BasesPropertyId[];
+		if (!order || order.length === 0) order = ["file.name"] as BasesPropertyId[];
+		const rankId = rankPropertyId(this.rankProp);
+		return order.filter((p) => !(this.mode === "rank" && p === rankId));
+	}
+
+	private displayedEntries(groupIndex: number): BasesEntry[] {
+		const group = this.data?.groupedData?.[groupIndex];
+		if (!group) return [];
+		const sig = signatureOf(group.entries.map(entryPath));
+		return sortGroupEntries(group.entries, this.mode, this.rankProp, this.config, this.optimistic.get(sig));
+	}
+
+	private render(): void {
+		if (this.drag) this.endDrag();
+		const root = this.rootEl;
+		root.empty();
+		if (!this.data) return;
+
+		const mode = this.mode;
+		const rankProp = this.rankProp;
+
+		if (this.showHint) {
+			const hint = root.createDiv({ cls: "bdr-hint" });
+			hint.textContent =
+				mode === "rank"
+					? `Drag a handle onto a row to place it before that row. Ranks are stored in the “${rankProp}” property (10, 20, 30…); sorting another view by ${rankProp} shows the same order. Right-click a handle to reset.`
+					: "Drag a handle onto a row to place it before that row. Order is stored in this view only (in the .base file). Right-click a handle to reset.";
+		}
+
+		const groups = this.data.groupedData ?? [];
+		const total = groups.reduce((sum, g) => sum + g.entries.length, 0);
+		if (total === 0) {
+			root.createDiv({ cls: "bdr-empty", text: "No notes match this view." });
+			return;
+		}
+
+		const columns = this.columns();
+		const showArrows = this.showArrows;
+
+		groups.forEach((group, groupIndex) => {
+			const sig = signatureOf(group.entries.map(entryPath));
+			const optimisticPaths = this.optimistic.get(sig);
+			if (optimisticPaths && mode === "rank") {
+				const byRank = sortByRank(group.entries, (e) => entryRank(e, rankProp)).map(entryPath);
+				if (pathsEqual(byRank, optimisticPaths)) this.optimistic.delete(sig);
+			}
+			const entries = sortGroupEntries(
+				group.entries,
+				mode,
+				rankProp,
+				this.config,
+				this.optimistic.get(sig)
+			);
+			if (entries.length === 0) return;
+
+			const section = root.createDiv({ cls: "bdr-group" });
+			if (group.hasKey() && group.key) {
+				const heading = section.createEl("h3", { cls: "bdr-group-title" });
+				try {
+					group.key.renderTo(heading, this.app.renderContext);
+					if (!heading.textContent?.trim()) heading.textContent = group.key.toString();
+				} catch {
+					heading.textContent = group.key.toString();
+				}
+			}
+
+			const table = section.createEl("table", { cls: "bdr-table" });
+			const thead = table.createEl("thead");
+			const headRow = thead.createEl("tr");
+			headRow.createEl("th", { cls: "bdr-move-col", text: "Move" });
+			for (const prop of columns) {
+				headRow.createEl("th", { text: this.config.getDisplayName(prop) });
+			}
+
+			const tbody = table.createEl("tbody");
+			entries.forEach((entry, index) => {
+				const row = tbody.createEl("tr", {
+					cls: "bdr-row",
+					attr: { "data-path": entry.file.path, "data-group": String(groupIndex) },
+				});
+				const moveCell = row.createEl("td", { cls: "bdr-move-cell" });
+				const controls = moveCell.createDiv({ cls: "bdr-move-controls" });
+				const doc = controls.ownerDocument;
+				const grip = makeIconButton(doc, "bdr-btn bdr-grip", "grip-vertical", "Drag to reorder");
+				controls.appendChild(grip);
+				if (showArrows) {
+					const up = makeIconButton(doc, "bdr-btn bdr-move-up", "arrow-up", "Move up");
+					up.disabled = index === 0;
+					controls.appendChild(up);
+					const down = makeIconButton(doc, "bdr-btn bdr-move-down", "arrow-down", "Move down");
+					down.disabled = index === entries.length - 1;
+					controls.appendChild(down);
+				}
+				for (const prop of columns) {
+					const cell = row.createEl("td", {
+						cls: "bdr-cell",
+						attr: { "data-property": prop },
+					});
+					this.renderCell(entry, prop, cell);
+				}
+			});
+		});
+
+		this.restoreFocus();
+	}
+
+	private renderCell(entry: BasesEntry, propId: BasesPropertyId, cell: HTMLElement): void {
+		let value = null;
+		try {
+			value = entry.getValue(propId);
+		} catch {
+			value = null;
+		}
+		if (propId === "file.name") {
+			if (value) {
+				try {
+					value.renderTo(cell, this.app.renderContext);
+				} catch {
+					/* fall through to the manual link below */
+				}
+				if (cell.querySelector("a")) return;
+				cell.empty();
+			}
+			cell.createEl("a", {
+				cls: "internal-link bdr-file-link",
+				text: entry.file.basename,
+				attr: { href: entry.file.path, "data-href": entry.file.path },
+			});
+			return;
+		}
+		if (!value) return;
+		try {
+			value.renderTo(cell, this.app.renderContext);
+		} catch {
+			cell.setText(value.toString());
+		}
+	}
+
+	private restoreFocus(): void {
+		if (!this.focusAfterRender) return;
+		const separator = this.focusAfterRender.lastIndexOf("|");
+		const path = this.focusAfterRender.slice(0, separator);
+		const action = this.focusAfterRender.slice(separator + 1);
+		this.focusAfterRender = null;
+		const rows = this.rootEl.querySelectorAll("tr.bdr-row");
+		for (const row of Array.from(rows)) {
+			if ((row as HTMLElement).dataset.path !== path) continue;
+			const selector =
+				action === "up" ? ".bdr-move-up" : action === "down" ? ".bdr-move-down" : ".bdr-grip";
+			const button = row.querySelector(selector) as HTMLElement | null;
+			button?.focus({ preventScroll: true });
+			return;
+		}
+	}
+
+	private trackDrag(): void {
+		const drag = this.drag;
+		if (!drag) return;
+		scrollNearEdge(drag.scroller, drag.lastX, drag.lastY);
+		this.updateDropTarget(drag.lastX, drag.lastY);
+		drag.raf = drag.win.requestAnimationFrame(() => this.trackDrag());
+	}
+
+	private updateDropTarget(x: number, y: number): void {
+		const drag = this.drag;
+		if (!drag) return;
+		if (Math.max(Math.abs(x - drag.startX), Math.abs(y - drag.startY)) < 4) {
+			this.clearDropTarget();
+			return;
+		}
+		const doc = this.rootEl.ownerDocument;
+		let rowEl: HTMLElement | null = null;
+		for (const el of doc.elementsFromPoint(x, y)) {
+			const candidate = (el as HTMLElement).closest?.("tr.bdr-row") as HTMLElement | null;
+			if (candidate && this.rootEl.contains(candidate)) {
+				rowEl = candidate;
+				break;
+			}
+		}
+		this.clearDropTarget();
+		if (!rowEl?.dataset.path) return;
+		if (rowEl.dataset.path === drag.sourcePath) return;
+		if (Number(rowEl.dataset.group ?? -1) !== drag.groupIndex) return;
+		const rect = rowEl.getBoundingClientRect();
+		drag.after = y >= rect.top + rect.height / 2;
+		drag.targetPath = rowEl.dataset.path;
+		drag.targetRow = rowEl;
+		rowEl.classList.add(drag.after ? "bdr-drop-after" : "bdr-drop-before");
+	}
+
+	private clearDropTarget(): void {
+		const drag = this.drag;
+		if (drag?.targetRow) {
+			drag.targetRow.classList.remove("bdr-drop-before", "bdr-drop-after");
+			drag.targetRow = null;
+			drag.targetPath = null;
+		}
+	}
+
+	private endDrag(): void {
+		const drag = this.drag;
+		if (!drag) return;
+		this.drag = null;
+		drag.win.cancelAnimationFrame(drag.raf);
+		this.rootEl
+			.querySelectorAll(".bdr-drop-before, .bdr-drop-after, .bdr-dragging")
+			.forEach((el) => el.classList.remove("bdr-drop-before", "bdr-drop-after", "bdr-dragging"));
+		drag.gripEl.classList.remove("is-dragging");
+		try {
+			if (drag.gripEl.hasPointerCapture(drag.pointerId)) {
+				drag.gripEl.releasePointerCapture(drag.pointerId);
+			}
+		} catch {
+			/* ignore */
+		}
+	}
+
+	private moveByOne(groupIndex: number, path: string, dir: number, focusAction: string): void {
+		const entries = this.displayedEntries(groupIndex);
+		const index = entries.findIndex((e) => e.file.path === path);
+		const target = entries[index + dir];
+		if (!target) return;
+		void this.commitMove(groupIndex, path, target.file.path, dir > 0, `${path}|${focusAction}`);
+	}
+
+	private async commitMove(
+		groupIndex: number,
+		source: string,
+		target: string,
+		after: boolean,
+		focusKey: string | null
+	): Promise<void> {
+		const displayed = this.displayedEntries(groupIndex);
+		const plan = planGroupMove(displayed, source, target, after);
+		if (!plan) return;
+		this.focusAfterRender = focusKey ?? `${source}|grip`;
+		try {
+			if (this.mode === "rank") {
+				this.optimistic.set(signatureOf(displayed.map(entryPath)), plan.newPaths);
+			}
+			await persistGroupOrder({
+				app: this.app,
+				mode: this.mode,
+				rankProp: this.rankProp,
+				config: this.config,
+				allPaths: (this.data?.data ?? []).map(entryPath),
+				orderedEntries: plan.orderedEntries,
+				newPaths: plan.newPaths,
+			});
+		} catch (error) {
+			console.error("[bases-drag-reorder] reorder failed", error);
+			new Notice("Drag to Reorder: could not save the new order.", 5000);
+		}
+		this.render();
+	}
+
+	private async resetGroup(groupIndex: number): Promise<void> {
+		try {
+			if (this.mode === "rank") {
+				const entries = this.displayedEntries(groupIndex);
+				this.optimistic.delete(signatureOf(entries.map(entryPath)));
+				await clearRanks(this.app, entries, this.rankProp);
+			} else {
+				this.config.set(VIEW_ORDER_KEY, null);
+			}
+		} catch (error) {
+			console.error("[bases-drag-reorder] reset failed", error);
+			new Notice("Drag to Reorder: could not reset the order.", 5000);
+		}
+		this.render();
+	}
+
+	private async resetAll(): Promise<void> {
+		try {
+			if (this.mode === "rank") {
+				this.optimistic.clear();
+				await clearRanks(this.app, this.data?.data ?? [], this.rankProp);
+			} else {
+				this.config.set(VIEW_ORDER_KEY, null);
+			}
+		} catch (error) {
+			console.error("[bases-drag-reorder] reset failed", error);
+			new Notice("Drag to Reorder: could not reset the order.", 5000);
+		}
+		this.render();
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Built-in Table view patch: injects a Move pill (grip + up/down) into rows
+// ---------------------------------------------------------------------------
+
+interface InternalTableView {
+	type: string;
+	containerEl: HTMLElement;
+	scrollEl?: HTMLElement;
+	config: {
+		type?: string;
+		get: (key: string) => unknown;
+		set: (key: string, value: unknown) => void;
+		query?: { file?: { extension?: string }; saveFn?: unknown };
+	};
+	data?: { groupedData?: Array<{ entries: BasesEntry[] }>; data?: BasesEntry[] };
+	rows?: Array<{ el: HTMLElement; entry: BasesEntry }>;
+	groups?: Array<{ tbodyEl: HTMLElement }>;
+	onDataUpdated: () => void;
+	onunload: () => void;
+	clearSelectedCells?: () => void;
+}
+
+interface PatchDragState extends Omit<DragState, "targetRow"> {
+	targetRow: HTMLElement | null;
+}
+
+class TableReorderPatch extends Component {
+	onStopped: (() => void) | null = null;
+
+	private view: InternalTableView;
+	private plugin: BasesDragReorderPlugin;
+	private doc: Document;
+	private win: Window;
+	private originalUpdateFn: () => void;
+	private originalUnloadFn: () => void;
+	private baselines = new WeakMap<object, BasesEntry[]>();
+	private optimistic = new Map<string, string[]>();
+	private observer: MutationObserver | null = null;
+	private injectRaf = 0;
+	private injectQueued = false;
+	private marker: HTMLElement;
+	private drag: PatchDragState | null = null;
+	private pendingFocus: string | null = null;
+	private stopped = false;
+	private warnedUnsupported = false;
+
+	constructor(view: InternalTableView, plugin: BasesDragReorderPlugin) {
+		super();
+		this.view = view;
+		this.plugin = plugin;
+		this.doc = view.containerEl.ownerDocument;
+		this.win = this.doc.defaultView ?? window;
+		this.originalUpdateFn = view.onDataUpdated;
+		this.originalUnloadFn = view.onunload;
+		this.marker = this.doc.createElement("div");
+		this.marker.className = "bdr-drop-marker";
+		this.marker.hidden = true;
+		this.doc.body.appendChild(this.marker);
+	}
+
+	private wrappedUpdate = (): void => {
+		if (this.drag && !this.stopped) {
+			// Data changed underneath an in-progress drag: cancel it.
+			this.endDrag();
+		}
+		this.applyOrder();
+		this.originalUpdateFn.apply(this.view);
+		this.injectPills();
+	};
+
+	private wrappedUnload = (): void => {
+		this.stop(false);
+		this.originalUnloadFn.apply(this.view);
+	};
+
+	onload(): void {
+		const view = this.view as unknown as Record<string, unknown>;
+		view.onDataUpdated = this.wrappedUpdate;
+		view.onunload = this.wrappedUnload;
+		this.registerContainerEvents();
+		this.observer = new MutationObserver(() => this.scheduleInject());
+		try {
+			this.observer.observe(this.view.containerEl, { childList: true, subtree: true });
+		} catch {
+			this.observer = null;
+		}
+		if (this.view.data && this.view.config) {
+			try {
+				this.wrappedUpdate();
+			} catch (error) {
+				console.warn("[bases-drag-reorder] initial table render patch failed", error);
+			}
+		}
+	}
+
+	onunload(): void {
+		this.stop(false);
+	}
+
+	stop(refresh: boolean): void {
+		if (this.stopped) return;
+		this.stopped = true;
+		this.endDrag();
+		if (this.observer) {
+			this.observer.disconnect();
+			this.observer = null;
+		}
+		if (this.injectRaf) this.win.cancelAnimationFrame(this.injectRaf);
+		this.injectQueued = false;
+		this.marker.remove();
+		const view = this.view as unknown as Record<string, unknown>;
+		if (view.onDataUpdated === this.wrappedUpdate) view.onDataUpdated = this.originalUpdateFn;
+		if (view.onunload === this.wrappedUnload) view.onunload = this.originalUnloadFn;
+		try {
+			this.view.containerEl.classList.remove("bdr-pills-always");
+			this.view.containerEl.querySelectorAll(".bdr-pill").forEach((el) => el.remove());
+		} catch {
+			/* container may already be detached */
+		}
+		if (refresh && this.view.data?.groupedData) {
+			for (const group of this.view.data.groupedData) {
+				const baseline = this.baselines.get(group as unknown as object);
+				if (baseline) (group as { entries: BasesEntry[] }).entries = baseline;
+			}
+			try {
+				this.originalUpdateFn.apply(this.view);
+			} catch {
+				/* ignore */
+			}
+		}
+		this.onStopped?.();
+	}
+
+	refresh(): void {
+		if (this.stopped) return;
+		try {
+			this.applyOrder();
+			this.originalUpdateFn.apply(this.view);
+			this.injectPills();
+		} catch (error) {
+			console.warn("[bases-drag-reorder] table refresh failed", error);
+		}
+	}
+
+	private supportsInternals(): boolean {
+		const v = this.view as unknown as Record<string, unknown>;
+		const config = v.config as Record<string, unknown> | undefined;
+		const data = v.data as Record<string, unknown> | undefined;
+		return !!(
+			v.type === "table" &&
+			v.containerEl &&
+			config &&
+			config.type === "table" &&
+			typeof config.get === "function" &&
+			typeof config.set === "function" &&
+			Array.isArray(data?.groupedData) &&
+			Array.isArray(v.rows) &&
+			Array.isArray(v.groups)
+		);
+	}
+
+	private isViewWritable(): boolean {
+		const query = this.view.config?.query as
+			| { file?: { extension?: string }; saveFn?: unknown }
+			| undefined;
+		return query?.file?.extension === "base" || typeof query?.saveFn === "function" || !!query?.saveFn;
+	}
+
+	private get mode(): OrderMode {
+		return this.plugin.settings.tableStorage;
+	}
+
+	private get rankProp(): string {
+		return sanitizeRankProperty(this.plugin.settings.rankProperty);
+	}
+
+	private applyOrder(): void {
+		if (!this.supportsInternals()) return;
+		if (this.mode === "view" && !this.isViewWritable()) return;
+		const groups = this.view.data?.groupedData ?? [];
+		for (const group of groups) {
+			const baseline = this.baselines.get(group as unknown as object) ?? group.entries;
+			this.baselines.set(group as unknown as object, baseline);
+			if (this.mode === "view") {
+				group.entries = sortBySavedOrder(baseline, entryPath, savedViewOrder(this.view.config));
+				continue;
+			}
+			const sig = signatureOf(baseline.map(entryPath));
+			const optimisticPaths = this.optimistic.get(sig);
+			if (optimisticPaths && samePathSet(optimisticPaths, baseline.map(entryPath))) {
+				const byRank = sortByRank(baseline, (e) => entryRank(e, this.rankProp));
+				if (pathsEqual(byRank.map(entryPath), optimisticPaths)) this.optimistic.delete(sig);
+				const byPath = new Map(baseline.map((e) => [e.file.path, e]));
+				group.entries = optimisticPaths
+					.map((p) => byPath.get(p))
+					.filter((e): e is BasesEntry => !!e);
+			} else {
+				group.entries = sortByRank(baseline, (e) => entryRank(e, this.rankProp));
+			}
+		}
+	}
+
+	private findGroupIndex(rowEl: HTMLElement): number {
+		const groups = this.view.groups ?? [];
+		return groups.findIndex((g) => g.tbodyEl === rowEl.parentElement);
+	}
+
+	private locateRow(el: Element | null): {
+		rowEl: HTMLElement;
+		entry: BasesEntry;
+		groupIndex: number;
+	} | null {
+		const row = el?.closest?.(".bases-tr") as HTMLElement | null;
+		if (!row || !this.view.containerEl.contains(row)) return null;
+		const item = (this.view.rows ?? []).find((r) => r.el === row);
+		if (!item?.entry?.file?.path) return null;
+		const groupIndex = this.findGroupIndex(row);
+		if (groupIndex < 0) return null;
+		return { rowEl: row, entry: item.entry, groupIndex };
+	}
+
+	private ensurePillButtons(pill: HTMLElement): {
+		grip: HTMLButtonElement;
+		up: HTMLButtonElement | null;
+		down: HTMLButtonElement | null;
+	} {
+		let grip = pill.querySelector(".bdr-grip") as HTMLButtonElement | null;
+		if (!grip) {
+			grip = makeIconButton(this.doc, "bdr-btn bdr-grip", "grip-vertical", "Drag to reorder");
+			pill.insertBefore(grip, pill.firstChild);
+		}
+		let up = pill.querySelector(".bdr-move-up") as HTMLButtonElement | null;
+		let down = pill.querySelector(".bdr-move-down") as HTMLButtonElement | null;
+		if (this.plugin.settings.showArrows) {
+			if (!up) {
+				up = makeIconButton(this.doc, "bdr-btn bdr-move-up", "arrow-up", "Move up");
+				pill.appendChild(up);
+			}
+			if (!down) {
+				down = makeIconButton(this.doc, "bdr-btn bdr-move-down", "arrow-down", "Move down");
+				pill.appendChild(down);
+			}
+		} else {
+			up?.remove();
+			down?.remove();
+			up = null;
+			down = null;
+		}
+		return { grip, up, down };
+	}
+
+	private injectPills(): void {
+		if (this.stopped) return;
+		if (!this.supportsInternals()) {
+			if (!this.warnedUnsupported) {
+				this.warnedUnsupported = true;
+				console.warn(
+					"[bases-drag-reorder] built-in table internals not recognized; drag handles are disabled for this view."
+				);
+			}
+			return;
+		}
+		if (this.mode === "view" && !this.isViewWritable()) return;
+
+		const container = this.view.containerEl;
+		container.classList.toggle("bdr-pills-always", this.plugin.settings.pillVisibility === "always");
+		const rowElements = new Set((this.view.rows ?? []).map((r) => r.el));
+		container.querySelectorAll(".bdr-pill").forEach((pill) => {
+			const row = pill.parentElement;
+			if (!row || !rowElements.has(row as HTMLElement)) pill.remove();
+		});
+
+		for (const item of this.view.rows ?? []) {
+			const rowEl = item.el;
+			if (!rowEl.isConnected) continue;
+			const groupIndex = this.findGroupIndex(rowEl);
+			if (groupIndex < 0) continue;
+			let pill = rowEl.querySelector(":scope > .bdr-pill") as HTMLElement | null;
+			if (!pill) {
+				pill = this.doc.createElement("div");
+				pill.className = "bdr-pill";
+				rowEl.appendChild(pill);
+			} else if (rowEl.lastElementChild !== pill) {
+				rowEl.appendChild(pill);
+			}
+			pill.dataset.path = item.entry.file.path;
+			pill.dataset.group = String(groupIndex);
+			const { grip, up, down } = this.ensurePillButtons(pill);
+			const groupEntries = this.view.data?.groupedData?.[groupIndex]?.entries ?? [];
+			const index = groupEntries.findIndex((e) => e.file.path === item.entry.file.path);
+			if (up) up.disabled = index <= 0;
+			if (down) down.disabled = index < 0 || index >= groupEntries.length - 1;
+			grip.setAttribute("aria-label", `Drag to reorder ${item.entry.file.basename}`);
+			if (this.pendingFocus) this.maybeRestoreFocus(pill, item.entry.file.path);
+		}
+	}
+
+	private maybeRestoreFocus(pill: HTMLElement, path: string): void {
+		if (!this.pendingFocus) return;
+		const separator = this.pendingFocus.lastIndexOf("|");
+		const focusPath = this.pendingFocus.slice(0, separator);
+		const action = this.pendingFocus.slice(separator + 1);
+		if (focusPath !== path) return;
+		this.pendingFocus = null;
+		const selector = action === "up" ? ".bdr-move-up" : action === "down" ? ".bdr-move-down" : ".bdr-grip";
+		const button = pill.querySelector(selector) as HTMLElement | null;
+		button?.focus({ preventScroll: true });
+	}
+
+	private scheduleInject(): void {
+		if (this.stopped || this.injectQueued) return;
+		this.injectQueued = true;
+		this.injectRaf = this.win.requestAnimationFrame(() => {
+			this.injectQueued = false;
+			this.injectRaf = 0;
+			this.injectPills();
+		});
+	}
+
+	private registerContainerEvents(): void {
+		const container = this.view.containerEl;
+		const win = this.win;
+
+		this.registerDomEvent(container, "pointerdown", (ev: PointerEvent) => {
+			const grip = (ev.target as HTMLElement | null)?.closest?.(".bdr-grip") as HTMLElement | null;
+			if (!grip || !container.contains(grip) || ev.button !== 0) return;
+			const pill = grip.closest(".bdr-pill") as HTMLElement | null;
+			const located = pill ? this.locateRow(pill) : null;
+			if (!located) return;
+			ev.preventDefault();
+			this.drag = {
+				sourcePath: located.entry.file.path,
+				groupIndex: located.groupIndex,
+				pointerId: ev.pointerId,
+				startX: ev.clientX,
+				startY: ev.clientY,
+				lastX: ev.clientX,
+				lastY: ev.clientY,
+				gripEl: grip,
+				scroller: this.view.scrollEl ?? findScroller(container),
+				targetPath: null,
+				targetRow: null,
+				after: false,
+				raf: 0,
+				win,
+			};
+			try {
+				grip.setPointerCapture(ev.pointerId);
+			} catch {
+				/* best-effort */
+			}
+			located.rowEl.classList.add("bdr-drag-source");
+			grip.classList.add("is-dragging");
+			this.drag.raf = win.requestAnimationFrame(() => this.trackDrag());
+		});
+
+		this.registerDomEvent(container, "click", (ev: MouseEvent) => {
+			const target = ev.target as HTMLElement | null;
+			if (!target) return;
+			const up = target.closest(".bdr-move-up") as HTMLElement | null;
+			const down = target.closest(".bdr-move-down") as HTMLElement | null;
+			if (!up && !down) return;
+			const pill = (up ?? down)?.closest(".bdr-pill") as HTMLElement | null;
+			const located = pill ? this.locateRow(pill) : null;
+			if (!located) return;
+			ev.preventDefault();
+			this.moveByOne(located.groupIndex, located.entry.file.path, up ? -1 : 1, up ? "up" : "down");
+		});
+
+		this.registerDomEvent(container, "keydown", (ev: KeyboardEvent) => {
+			const grip = (ev.target as HTMLElement | null)?.closest?.(".bdr-grip") as HTMLElement | null;
+			if (!grip || !["ArrowUp", "ArrowDown"].includes(ev.key)) return;
+			const pill = grip.closest(".bdr-pill") as HTMLElement | null;
+			const located = pill ? this.locateRow(pill) : null;
+			if (!located) return;
+			ev.preventDefault();
+			const upKey = ev.key === "ArrowUp";
+			this.moveByOne(
+				located.groupIndex,
+				located.entry.file.path,
+				upKey ? -1 : 1,
+				this.plugin.settings.showArrows ? (upKey ? "up" : "down") : "grip"
+			);
+		});
+
+		this.registerDomEvent(container, "contextmenu", (ev: MouseEvent) => {
+			const pill = (ev.target as HTMLElement | null)?.closest?.(".bdr-pill") as HTMLElement | null;
+			if (!pill || !container.contains(pill)) return;
+			const located = this.locateRow(pill);
+			if (!located) return;
+			ev.preventDefault();
+			new Menu()
+				.addItem((item) =>
+					item
+						.setTitle("Reset manual order for this group")
+						.setIcon("rotate-ccw")
+						.onClick(() => void this.resetGroup(located.groupIndex))
+				)
+				.addItem((item) =>
+					item
+						.setTitle("Reset manual order for the whole view")
+						.setIcon("rotate-ccw")
+						.onClick(() => void this.resetAll())
+				)
+				.showAtMouseEvent(ev);
+		});
+
+		this.registerDomEvent(win, "pointermove", (ev: PointerEvent) => {
+			if (!this.drag || ev.pointerId !== this.drag.pointerId) return;
+			this.drag.lastX = ev.clientX;
+			this.drag.lastY = ev.clientY;
+			this.updateDropTarget(ev.clientX, ev.clientY);
+		});
+		this.registerDomEvent(win, "pointerup", (ev: PointerEvent) => {
+			if (!this.drag || ev.pointerId !== this.drag.pointerId) return;
+			const { sourcePath, groupIndex } = this.drag;
+			this.updateDropTarget(ev.clientX, ev.clientY);
+			const targetPath = this.drag?.targetPath ?? null;
+			const after = this.drag?.after ?? false;
+			this.endDrag();
+			if (targetPath) {
+				void this.commitMove(groupIndex, sourcePath, targetPath, after, `${sourcePath}|grip`);
+			}
+		});
+		this.registerDomEvent(win, "pointercancel", () => this.endDrag());
+		this.registerDomEvent(win, "blur", () => this.endDrag());
+		this.registerDomEvent(win, "keydown", (ev: KeyboardEvent) => {
+			if (this.drag && ev.key === "Escape") {
+				ev.preventDefault();
+				this.endDrag();
+			}
+		});
+	}
+
+	private trackDrag(): void {
+		const drag = this.drag;
+		if (!drag) return;
+		scrollNearEdge(drag.scroller, drag.lastX, drag.lastY);
+		this.updateDropTarget(drag.lastX, drag.lastY);
+		drag.raf = drag.win.requestAnimationFrame(() => this.trackDrag());
+	}
+
+	private updateDropMarker(rowEl: HTMLElement, after: boolean): void {
+		const rect = rowEl.getBoundingClientRect();
+		const clip = this.drag?.scroller?.getBoundingClientRect() ?? this.view.containerEl.getBoundingClientRect();
+		const left = Math.max(rect.left, clip.left);
+		const right = Math.min(rect.right, clip.right);
+		this.marker.hidden = false;
+		this.marker.style.left = `${left}px`;
+		this.marker.style.width = `${Math.max(0, right - left)}px`;
+		this.marker.style.top = `${(after ? rect.bottom : rect.top) - 1}px`;
+	}
+
+	private updateDropTarget(x: number, y: number): void {
+		const drag = this.drag;
+		if (!drag) return;
+		if (Math.max(Math.abs(x - drag.startX), Math.abs(y - drag.startY)) < 4) {
+			drag.targetPath = null;
+			drag.targetRow = null;
+			this.marker.hidden = true;
+			return;
+		}
+		let found: ReturnType<TableReorderPatch["locateRow"]> = null;
+		for (const el of this.doc.elementsFromPoint(x, y)) {
+			if (el === this.marker || this.marker.contains(el as Node)) continue;
+			found = this.locateRow(el as Element);
+			if (found) break;
+		}
+		if (!found || found.entry.file.path === drag.sourcePath || found.groupIndex !== drag.groupIndex) {
+			drag.targetPath = null;
+			drag.targetRow = null;
+			this.marker.hidden = true;
+			return;
+		}
+		const rect = found.rowEl.getBoundingClientRect();
+		drag.after = y >= rect.top + rect.height / 2;
+		drag.targetPath = found.entry.file.path;
+		drag.targetRow = found.rowEl;
+		this.updateDropMarker(found.rowEl, drag.after);
+	}
+
+	private endDrag(): void {
+		const drag = this.drag;
+		if (!drag) return;
+		this.drag = null;
+		drag.win.cancelAnimationFrame(drag.raf);
+		this.marker.hidden = true;
+		this.view.containerEl
+			.querySelectorAll(".bdr-drag-source")
+			.forEach((el) => el.classList.remove("bdr-drag-source"));
+		drag.gripEl.classList.remove("is-dragging");
+		try {
+			if (drag.gripEl.hasPointerCapture(drag.pointerId)) {
+				drag.gripEl.releasePointerCapture(drag.pointerId);
+			}
+		} catch {
+			/* ignore */
+		}
+	}
+
+	private moveByOne(groupIndex: number, path: string, dir: number, focusAction: string): void {
+		const entries = this.view.data?.groupedData?.[groupIndex]?.entries ?? [];
+		const index = entries.findIndex((e) => e.file.path === path);
+		const target = entries[index + dir];
+		if (!target) return;
+		void this.commitMove(groupIndex, path, target.file.path, dir > 0, `${path}|${focusAction}`);
+	}
+
+	private async commitMove(
+		groupIndex: number,
+		source: string,
+		target: string,
+		after: boolean,
+		focusKey: string | null
+	): Promise<void> {
+		const displayed = this.view.data?.groupedData?.[groupIndex]?.entries ?? [];
+		const plan = planGroupMove(displayed, source, target, after);
+		if (!plan) return;
+		this.pendingFocus = focusKey;
+		try {
+			this.view.clearSelectedCells?.();
+		} catch {
+			/* ignore */
+		}
+		try {
+			if (this.mode === "rank") {
+				this.optimistic.set(signatureOf(displayed.map(entryPath)), plan.newPaths);
+			} else if (!this.isViewWritable()) {
+				new Notice(
+					"Drag to Reorder: view-only order needs a saved .base file. Switch the built-in table storage to “Rank property” in plugin settings, or open the base as a file.",
+					7000
+				);
+				return;
+			}
+			await persistGroupOrder({
+				app: this.plugin.app,
+				mode: this.mode,
+				rankProp: this.rankProp,
+				config: this.view.config,
+				allPaths: (this.view.data?.data ?? []).map(entryPath),
+				orderedEntries: plan.orderedEntries,
+				newPaths: plan.newPaths,
+			});
+		} catch (error) {
+			console.error("[bases-drag-reorder] reorder failed", error);
+			new Notice("Drag to Reorder: could not save the new order.", 5000);
+			this.pendingFocus = null;
+			return;
+		}
+		if (!this.stopped) {
+			try {
+				this.wrappedUpdate();
+			} catch (error) {
+				console.warn("[bases-drag-reorder] re-render after reorder failed", error);
+			}
+		}
+	}
+
+	private async resetGroup(groupIndex: number): Promise<void> {
+		try {
+			if (this.mode === "rank") {
+				const entries = this.view.data?.groupedData?.[groupIndex]?.entries ?? [];
+				this.optimistic.delete(signatureOf(entries.map(entryPath)));
+				await clearRanks(this.plugin.app, entries, this.rankProp);
+			} else {
+				this.view.config.set(VIEW_ORDER_KEY, null);
+			}
+		} catch (error) {
+			console.error("[bases-drag-reorder] reset failed", error);
+			new Notice("Drag to Reorder: could not reset the order.", 5000);
+			return;
+		}
+		this.refresh();
+	}
+
+	private async resetAll(): Promise<void> {
+		try {
+			if (this.mode === "rank") {
+				this.optimistic.clear();
+				await clearRanks(this.plugin.app, this.view.data?.data ?? [], this.rankProp);
+			} else {
+				this.view.config.set(VIEW_ORDER_KEY, null);
+			}
+		} catch (error) {
+			console.error("[bases-drag-reorder] reset failed", error);
+			new Notice("Drag to Reorder: could not reset the order.", 5000);
+			return;
+		}
+		this.refresh();
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Plugin
+// ---------------------------------------------------------------------------
+
+function viewOptions(plugin: BasesDragReorderPlugin): BasesAllOptions[] {
+	return [
+		{
+			type: "group",
+			displayName: "Manual order",
+			items: [
+				{
+					type: "dropdown",
+					key: "mode",
+					displayName: "Order storage",
+					default: "rank",
+					options: {
+						rank: "Rank property on each note",
+						view: "This view only (stored in the .base file)",
+					},
+				},
+				{
+					type: "text",
+					key: "rankProperty",
+					displayName: "Rank property",
+					default: sanitizeRankProperty(plugin.settings.rankProperty) || DEFAULT_RANK_PROPERTY,
+					placeholder: DEFAULT_RANK_PROPERTY,
+				},
+				{
+					type: "toggle",
+					key: "showArrows",
+					displayName: "Show up/down buttons",
+					default: true,
+				},
+				{
+					type: "toggle",
+					key: "showHint",
+					displayName: "Show hint line",
+					default: true,
+				},
+			],
+		},
+	];
+}
+
+class BasesDragReorderSettingTab extends PluginSettingTab {
+	private plugin: BasesDragReorderPlugin;
+
+	constructor(app: App, plugin: BasesDragReorderPlugin) {
+		super(app, plugin);
+		this.plugin = plugin;
+	}
+
+	display(): void {
+		const { containerEl } = this;
+		containerEl.empty();
+		containerEl.createEl("h2", { text: "Drag to Reorder for Bases" });
+		containerEl.createDiv({
+			cls: "setting-item-description",
+			text: "Adds a Move grip (with ↑/↓ buttons) to every row of the built-in Bases table view, and a dedicated “Drag reorder table” view you can add to any base. Dragging reorders notes within their group. Disable any other Bases row-order plugin to avoid duplicate handles.",
+		});
+
+		new Setting(containerEl)
+			.setName("Built-in table: order storage")
+			.setDesc(
+				"Rank property writes a number (10, 20, 30…) into each note's frontmatter, so sorting any view by that property shows the same order. View-only stores the order inside the .base file and touches no notes."
+			)
+			.addDropdown((dropdown) =>
+				dropdown
+					.addOption("rank", "Rank property on each note")
+					.addOption("view", "View only (in the .base file)")
+					.setValue(this.plugin.settings.tableStorage)
+					.onChange(async (value) => {
+						this.plugin.settings.tableStorage = value === "view" ? "view" : "rank";
+						await this.plugin.saveSettings();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("Rank property")
+			.setDesc("Frontmatter property used when order storage is “Rank property”. The dedicated view can override this per view.")
+			.addText((text) =>
+				text
+					.setPlaceholder(DEFAULT_RANK_PROPERTY)
+					.setValue(this.plugin.settings.rankProperty)
+					.onChange(async (value) => {
+						this.plugin.settings.rankProperty = sanitizeRankProperty(value);
+						await this.plugin.saveSettings();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("Move pill in built-in table")
+			.setDesc("Show the grip/↑/↓ pill on every row, or only while hovering a row. The pill sits at the right edge of the row.")
+			.addDropdown((dropdown) =>
+				dropdown
+					.addOption("hover", "On row hover")
+					.addOption("always", "Always visible")
+					.setValue(this.plugin.settings.pillVisibility)
+					.onChange(async (value) => {
+						this.plugin.settings.pillVisibility = value === "always" ? "always" : "hover";
+						await this.plugin.saveSettings();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("Show up/down buttons")
+			.setDesc("Show ↑ and ↓ buttons next to the drag grip (keyboard alternative to dragging).")
+			.addToggle((toggle) =>
+				toggle.setValue(this.plugin.settings.showArrows).onChange(async (value) => {
+					this.plugin.settings.showArrows = value;
+					await this.plugin.saveSettings();
+				})
+			);
+	}
+}
+
+export default class BasesDragReorderPlugin extends Plugin {
+	settings: BasesDragReorderSettings = { ...DEFAULT_SETTINGS };
+	private tablePatches = new Map<unknown, TableReorderPatch>();
+	private tablePatchWarned = false;
+
+	async onload(): Promise<void> {
+		await this.loadSettings();
+
+		const registered = this.registerBasesView(VIEW_TYPE_ID, {
+			name: "Drag reorder table",
+			icon: "grip-vertical",
+			factory: (controller: QueryController, containerEl: HTMLElement) =>
+				new DragReorderView(controller, containerEl, this),
+			options: () => viewOptions(this),
+		});
+		if (!registered) {
+			new Notice(
+				"Drag to Reorder for Bases: the dedicated view could not be registered (is the core Bases plugin enabled?). The built-in table handles may still work.",
+				6000
+			);
+		}
+
+		this.addSettingTab(new BasesDragReorderSettingTab(this.app, this));
+		this.attachTablePatching();
+	}
+
+	onunload(): void {
+		for (const patch of [...this.tablePatches.values()]) {
+			patch.stop(true);
+		}
+		this.tablePatches.clear();
+	}
+
+	async loadSettings(): Promise<void> {
+		const data = (await this.loadData()) as Partial<BasesDragReorderSettings> | null;
+		this.settings = { ...DEFAULT_SETTINGS, ...(data ?? {}) };
+		this.settings.rankProperty = sanitizeRankProperty(this.settings.rankProperty);
+		if (this.settings.tableStorage !== "view" && this.settings.tableStorage !== "rank") {
+			this.settings.tableStorage = DEFAULT_SETTINGS.tableStorage;
+		}
+		if (this.settings.pillVisibility !== "always" && this.settings.pillVisibility !== "hover") {
+			this.settings.pillVisibility = DEFAULT_SETTINGS.pillVisibility;
+		}
+	}
+
+	async saveSettings(): Promise<void> {
+		await this.saveData(this.settings);
+		for (const patch of this.tablePatches.values()) {
+			patch.refresh();
+		}
+	}
+
+	private attachTablePatching(): void {
+		// The core Bases table registration only exists once bases has
+		// initialized, which is guaranteed by layout-ready time. Wrapping the
+		// factory at plugin-load time can therefore miss it entirely (tables
+		// that already existed still get patched via attachExisting below).
+		this.app.workspace.onLayoutReady(() => {
+			try {
+				const appAny = this.app as unknown as {
+					internalPlugins?: {
+						getPluginById?: (id: string) => { instance?: { getRegistration?: (id: string) => unknown } } | null;
+					};
+				};
+				const core = appAny.internalPlugins?.getPluginById?.("bases")?.instance;
+				const registration = core?.getRegistration?.("table") as
+					| { factory?: (...args: unknown[]) => unknown }
+					| undefined;
+				if (!registration || typeof registration.factory !== "function") {
+					if (!this.tablePatchWarned) {
+						this.tablePatchWarned = true;
+						console.warn(
+							"[bases-drag-reorder] core Bases table registration not found; built-in table handles are disabled. The dedicated Drag reorder table view still works."
+						);
+					}
+					return;
+				}
+				const originalFactory = registration.factory;
+				const wrappedFactory = (...args: unknown[]) => {
+					const view = originalFactory(...args);
+					try {
+						this.attachTablePatch(view);
+					} catch (error) {
+						console.warn("[bases-drag-reorder] could not attach to a table view", error);
+					}
+					return view;
+				};
+				registration.factory = wrappedFactory;
+				this.register(() => {
+					if (registration.factory === wrappedFactory) {
+						registration.factory = originalFactory;
+					}
+				});
+
+				this.app.workspace.iterateAllLeaves((leaf) => {
+					this.attachExisting(leaf.view as unknown, new Set());
+				});
+			} catch (error) {
+				console.warn("[bases-drag-reorder] built-in table patch unavailable", error);
+			}
+		});
+	}
+
+	private attachTablePatch(view: unknown): void {
+		if (!view || typeof view !== "object") return;
+		const candidate = view as InternalTableView;
+		if (candidate.type !== "table" || !candidate.containerEl) return;
+		if (this.tablePatches.has(view)) return;
+		const patch = new TableReorderPatch(candidate, this);
+		patch.onStopped = () => {
+			this.tablePatches.delete(view);
+		};
+		this.tablePatches.set(view, patch);
+		patch.load();
+	}
+
+	private attachExisting(component: unknown, seen: Set<unknown>): void {
+		if (!component || typeof component !== "object" || seen.has(component)) return;
+		seen.add(component);
+		const comp = component as Record<string, unknown>;
+		const controller = comp.controller as Record<string, unknown> | undefined;
+		const controllerView = controller?.view as { type?: string } | undefined;
+		if (controllerView?.type === "table") this.attachTablePatch(controllerView);
+		if (comp.type === "table") this.attachTablePatch(component);
+		if (Array.isArray(comp._children)) {
+			for (const child of comp._children) this.attachExisting(child, seen);
+		}
+		if (comp.previewMode) this.attachExisting(comp.previewMode, seen);
+		if (comp.renderer) this.attachExisting(comp.renderer, seen);
+	}
+}

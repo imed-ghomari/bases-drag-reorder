@@ -1,0 +1,29 @@
+{
+	"name": "bases-drag-reorder",
+	"version": "1.0.0",
+	"description": "Drag rows to reorder notes in Obsidian Bases: augments the built-in table view with a Move pill (grip + up/down) and ships a dedicated drag-reorder table view.",
+	"main": "main.js",
+	"scripts": {
+		"dev": "node esbuild.config.mjs",
+		"build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
+		"test": "node --test test/order.test.mjs",
+		"deploy": "bash scripts/deploy.sh"
+	},
+	"keywords": ["obsidian", "bases", "plugin"],
+	"author": "imed-ghomari",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/imed-ghomari/bases-drag-reorder.git"
+	},
+	"bugs": {
+		"url": "https://github.com/imed-ghomari/bases-drag-reorder/issues"
+	},
+	"homepage": "https://github.com/imed-ghomari/bases-drag-reorder#readme",
+	"license": "MIT",
+	"devDependencies": {
+		"@types/node": "^22.0.0",
+		"esbuild": "^0.24.0",
+		"obsidian": "^1.10.0",
+		"typescript": "^5.6.0"
+	}
+}

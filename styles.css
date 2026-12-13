@@ -1,0 +1,172 @@
+/* Drag to Reorder for Bases
+   1) Dedicated "Drag reorder table" view (.bdr-root ...)
+   2) Move pill injected into rows of the built-in Bases table (.bdr-pill ...) */
+
+/* ---------- shared buttons ---------- */
+.bdr-btn {
+	display: inline-grid;
+	place-items: center;
+	width: 24px;
+	height: 24px;
+	min-height: 0;
+	padding: 0;
+	border-radius: var(--radius-s);
+	color: var(--text-muted);
+	background: transparent;
+	box-shadow: none;
+	cursor: pointer;
+	flex: 0 0 auto;
+}
+
+.bdr-btn:hover:not(:disabled),
+.bdr-btn:focus-visible {
+	color: var(--text-normal);
+	background: var(--background-modifier-hover);
+}
+
+.bdr-btn:disabled {
+	opacity: 0.35;
+	cursor: default;
+}
+
+.bdr-btn svg {
+	width: 14px;
+	height: 14px;
+}
+
+.bdr-grip {
+	cursor: grab;
+	touch-action: none;
+}
+
+.bdr-grip:active,
+.bdr-grip.is-dragging {
+	cursor: grabbing;
+}
+
+/* ---------- dedicated view ---------- */
+.bdr-root {
+	overflow-y: auto;
+	padding: var(--size-4-3);
+	height: 100%;
+	box-sizing: border-box;
+}
+
+.bdr-hint {
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+	margin-bottom: var(--size-4-3);
+}
+
+.bdr-empty {
+	color: var(--text-muted);
+	padding: var(--size-4-4);
+}
+
+.bdr-group {
+	margin-bottom: var(--size-4-6);
+}
+
+.bdr-group-title {
+	margin: var(--size-4-2) 0;
+	font-size: var(--font-ui-medium);
+	font-weight: var(--font-semibold);
+}
+
+.bdr-table {
+	width: 100%;
+	border-collapse: collapse;
+}
+
+.bdr-table th,
+.bdr-table td {
+	text-align: left;
+	padding: 6px 10px;
+	border-bottom: 1px solid var(--background-modifier-border);
+	vertical-align: middle;
+}
+
+.bdr-table th {
+	font-weight: var(--font-semibold);
+	background: var(--background-primary-alt);
+}
+
+.bdr-move-col,
+.bdr-move-cell {
+	width: 112px;
+	min-width: 112px;
+	white-space: nowrap;
+}
+
+.bdr-move-controls {
+	display: inline-flex;
+	align-items: center;
+	gap: 2px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-s);
+	background: var(--background-primary);
+	padding: 2px;
+}
+
+.bdr-table tbody tr.bdr-row:hover {
+	background: var(--background-modifier-hover);
+}
+
+tr.bdr-row.bdr-dragging {
+	opacity: 0.45;
+}
+
+.bdr-table tr.bdr-drop-before td {
+	box-shadow: inset 0 2px 0 0 var(--interactive-accent);
+}
+
+.bdr-table tr.bdr-drop-after td {
+	box-shadow: inset 0 -2px 0 0 var(--interactive-accent);
+}
+
+/* ---------- built-in table Move pill ---------- */
+.bdr-pill {
+	position: absolute;
+	right: 6px;
+	top: 50%;
+	transform: translateY(-50%);
+	z-index: var(--layer-popover, 30);
+	display: inline-flex;
+	align-items: center;
+	gap: 2px;
+	padding: 2px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-s);
+	background: var(--background-primary);
+	box-shadow: var(--shadow-s);
+	opacity: 0;
+	visibility: hidden;
+	pointer-events: none;
+	transition: opacity 0.12s ease;
+}
+
+.bases-tr:hover .bdr-pill,
+.bases-tr:focus-within .bdr-pill,
+.bdr-pill:focus-within,
+.bdr-pills-always .bdr-pill {
+	opacity: 1;
+	visibility: visible;
+	pointer-events: auto;
+}
+
+.bases-tr.bdr-drag-source {
+	opacity: 0.55;
+}
+
+.bdr-drop-marker {
+	position: fixed;
+	z-index: var(--layer-popover, 30);
+	height: 2px;
+	border-radius: 1px;
+	background: var(--interactive-accent);
+	pointer-events: none;
+}
+
+.bdr-drop-marker[hidden] {
+	display: none;
+}
