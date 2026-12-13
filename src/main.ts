@@ -843,7 +843,9 @@ class TableReorderPatch extends Component {
 		view.onDataUpdated = this.wrappedUpdate;
 		view.onunload = this.wrappedUnload;
 		this.registerContainerEvents();
-		this.observer = new MutationObserver(() => this.scheduleInject());
+		// Inject synchronously in the observer callback (microtask, before
+		// the next paint) so corrections never show an intermediate frame.
+		this.observer = new MutationObserver(() => this.injectControls());
 		try {
 			this.observer.observe(this.view.containerEl, { childList: true, subtree: true });
 		} catch {
@@ -1235,7 +1237,19 @@ class TableReorderPatch extends Component {
 		return (el.closest(".bdr-pill") || el.closest(".bdr-move-td")) as HTMLElement | null;
 	}
 
+	private injecting = false;
+
 	private injectControls(): void {
+		if (this.injecting) return;
+		this.injecting = true;
+		try {
+			this.injectControlsInner();
+		} finally {
+			this.injecting = false;
+		}
+	}
+
+	private injectControlsInner(): void {
 		if (this.stopped) return;
 		if (!this.supportsInternals()) {
 			if (!this.warnedUnsupported) {
@@ -1365,7 +1379,8 @@ class TableReorderPatch extends Component {
 		const scrollTarget = this.view.scrollEl ?? container;
 		this.registerDomEvent(scrollTarget, "scroll", () => {
 			this.updateFrozenColumn();
-			if (!this.drag) this.scheduleInject();
+			// Row recycling on scroll arrives via DOM mutations, which the
+			// observer injects synchronously; no timer needed here.
 		});
 		this.registerDomEvent(win, "resize", () => this.scheduleInject());
 		// Keyboard navigation moves/resizes the active-cell overlay in the
