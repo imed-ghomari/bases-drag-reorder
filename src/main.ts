@@ -797,6 +797,7 @@ class TableReorderPatch extends Component {
 	private baselines = new WeakMap<object, BasesEntry[]>();
 	private optimistic = new Map<string, string[]>();
 	private observer: MutationObserver | null = null;
+	private overlayObserver: MutationObserver | null = null;
 	private injectRaf = 0;
 	private injectQueued = false;
 	private marker: HTMLElement;
@@ -848,6 +849,28 @@ class TableReorderPatch extends Component {
 		} catch {
 			this.observer = null;
 		}
+		// Correct overlay styles in a microtask whenever Bases repositions
+		// them (async renders, mouse selection drags) — before the next paint.
+		this.overlayObserver = new MutationObserver((records) => {
+			for (const record of records) {
+				const node = record.target as HTMLElement;
+				if (
+					node.classList?.contains("bases-table-active-cell") ||
+					node.classList?.contains("bases-table-selection")
+				) {
+					this.adjustOverlay(node);
+				}
+			}
+		});
+		try {
+			this.overlayObserver.observe(this.scopeEl, {
+				attributes: true,
+				attributeFilter: ["style"],
+				subtree: true,
+			});
+		} catch {
+			this.overlayObserver = null;
+		}
 		if (this.view.data && this.view.config) {
 			try {
 				this.wrappedUpdate();
@@ -873,6 +896,10 @@ class TableReorderPatch extends Component {
 		if (this.observer) {
 			this.observer.disconnect();
 			this.observer = null;
+		}
+		if (this.overlayObserver) {
+			this.overlayObserver.disconnect();
+			this.overlayObserver = null;
 		}
 		if (this.injectRaf) this.win.clearTimeout(this.injectRaf);
 		if (this.refreshTimer) this.win.clearTimeout(this.refreshTimer);
@@ -1143,28 +1170,29 @@ class TableReorderPatch extends Component {
 	 * column mode), tracking what we applied so native re-renders that
 	 * reset the style are handled correctly.
 	 */
-	private adjustSelectionOverlays(): void {
+	private adjustOverlay(node: HTMLElement): void {
 		const target =
 			this.moveStyle === "column" ? moveColWidth(this.plugin.settings.showArrows) : 0;
+		const current = parseFloat(node.style.insetInlineStart);
+		if (!Number.isFinite(current)) return;
+		const applied = parseFloat(node.dataset.bdrColOffset ?? "") || 0;
+		const lastAdjusted = parseFloat(node.dataset.bdrColOffsetValue ?? "");
+		const base = current === lastAdjusted ? current - applied : current;
+		const desired = base + target;
+		if (desired !== current) node.style.insetInlineStart = `${desired}px`;
+		if (target > 0) {
+			node.dataset.bdrColOffset = String(target);
+			node.dataset.bdrColOffsetValue = String(desired);
+		} else {
+			delete node.dataset.bdrColOffset;
+			delete node.dataset.bdrColOffsetValue;
+		}
+	}
+
+	private adjustSelectionOverlays(): void {
 		this.scopeEl
 			.querySelectorAll(".bases-table-active-cell, .bases-table-selection")
-			.forEach((el) => {
-				const node = el as HTMLElement;
-				const current = parseFloat(node.style.insetInlineStart);
-				if (!Number.isFinite(current)) return;
-				const applied = parseFloat(node.dataset.bdrColOffset ?? "") || 0;
-				const lastAdjusted = parseFloat(node.dataset.bdrColOffsetValue ?? "");
-				const base = current === lastAdjusted ? current - applied : current;
-				const desired = base + target;
-				if (desired !== current) node.style.insetInlineStart = `${desired}px`;
-				if (target > 0) {
-					node.dataset.bdrColOffset = String(target);
-					node.dataset.bdrColOffsetValue = String(desired);
-				} else {
-					delete node.dataset.bdrColOffset;
-					delete node.dataset.bdrColOffsetValue;
-				}
-			});
+			.forEach((el) => this.adjustOverlay(el as HTMLElement));
 	}
 
 	/** Keep the Move column frozen at the inline-start edge while the table scrolls horizontally. */
@@ -1341,10 +1369,11 @@ class TableReorderPatch extends Component {
 		});
 		this.registerDomEvent(win, "resize", () => this.scheduleInject());
 		// Keyboard navigation moves/resizes the active-cell overlay in the
-		// native handler; re-apply our column offset right after it. Use a
-		// timer, not rAF: rAF is throttled away when the window is occluded.
+		// native handler (registered before ours, so it runs first in the
+		// same dispatch). Adjust synchronously here so the corrected
+		// position is what paints — no visible shift on each keypress.
 		this.registerDomEvent(container, "keydown", () => {
-			this.win.setTimeout(() => this.adjustSelectionOverlays(), 30);
+			this.adjustSelectionOverlays();
 		});
 
 		this.registerDomEvent(container, "pointerdown", (ev: PointerEvent) => {
