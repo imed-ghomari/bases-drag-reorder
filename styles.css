@@ -202,6 +202,25 @@ tr.bdr-row.bdr-dragging {
 	height: 28px;
 }
 
+/* Column mode: no borders on the controls/buttons themselves — the
+   column's own inline-end border is the only edge (also grip-only on mobile). */
+.bdr-move-td .bdr-move-controls {
+	border: none;
+	background: transparent;
+	padding: 0;
+	box-shadow: none;
+}
+
+.bdr-move-td .bdr-btn {
+	border: none;
+	box-shadow: none;
+	background: transparent;
+}
+
+.bdr-move-td .bdr-btn:hover:not(:disabled) {
+	background: var(--background-modifier-hover);
+}
+
 /* Compact (touch/narrow): grip only — arrows take too much space. */
 @media (max-width: 767px) {
 	:root {
