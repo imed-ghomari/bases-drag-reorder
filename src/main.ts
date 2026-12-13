@@ -417,8 +417,24 @@ class DragReorderView extends BasesView {
 		});
 	}
 
+	private dataVersion = 0;
+
 	onDataUpdated(): void {
+		this.dataVersion++;
 		this.render();
+	}
+
+	/**
+	 * After persisting a reorder, prefer the fresh render Bases sends us once
+	 * the writes land. Rendering immediately would paint stale entry
+	 * snapshots (e.g. a just-toggled checkbox) over current values.
+	 */
+	private scheduleRenderAfterCommit(): void {
+		const version = this.dataVersion;
+		const win = this.rootEl.ownerDocument.defaultView ?? window;
+		win.setTimeout(() => {
+			if (this.dataVersion === version) this.render();
+		}, 1500);
 	}
 
 	private columns(): BasesPropertyId[] {
@@ -677,7 +693,7 @@ class DragReorderView extends BasesView {
 			console.error("[bases-drag-reorder] reorder failed", error);
 			new Notice("Drag to Reorder: could not save the new order.", 5000);
 		}
-		this.render();
+		this.scheduleRenderAfterCommit();
 	}
 
 	private async resetGroup(groupIndex: number): Promise<void> {
@@ -693,7 +709,7 @@ class DragReorderView extends BasesView {
 			console.error("[bases-drag-reorder] reset failed", error);
 			new Notice("Drag to Reorder: could not reset the order.", 5000);
 		}
-		this.render();
+		this.scheduleRenderAfterCommit();
 	}
 
 	private async resetAll(): Promise<void> {
@@ -708,7 +724,7 @@ class DragReorderView extends BasesView {
 			console.error("[bases-drag-reorder] reset failed", error);
 			new Notice("Drag to Reorder: could not reset the order.", 5000);
 		}
-		this.render();
+		this.scheduleRenderAfterCommit();
 	}
 }
 
@@ -731,7 +747,10 @@ interface InternalTableView {
 	groups?: Array<{ tbodyEl: HTMLElement }>;
 	onDataUpdated: () => void;
 	onunload: () => void;
-	clearSelectedCells?: () => void;
+	// NOTE: never call the view's clearSelectedCells() here. Despite the
+	// name, it is the native "Clear selected cells" action: it writes null
+	// into every property in the selected cell range (e.g. erasing a
+	// just-checked `now` checkbox when a reorder commits).
 }
 
 interface PatchDragState extends Omit<DragState, "targetRow"> {
@@ -757,6 +776,8 @@ class TableReorderPatch extends Component {
 	private pendingFocus: string | null = null;
 	private stopped = false;
 	private warnedUnsupported = false;
+	private updateCounter = 0;
+	private refreshTimer = 0;
 
 	constructor(view: InternalTableView, plugin: BasesDragReorderPlugin) {
 		super();
@@ -773,6 +794,7 @@ class TableReorderPatch extends Component {
 	}
 
 	private wrappedUpdate = (): void => {
+		this.updateCounter++;
 		if (this.drag && !this.stopped) {
 			// Data changed underneath an in-progress drag: cancel it.
 			this.endDrag();
@@ -820,6 +842,8 @@ class TableReorderPatch extends Component {
 			this.observer = null;
 		}
 		if (this.injectRaf) this.win.cancelAnimationFrame(this.injectRaf);
+		if (this.refreshTimer) this.win.clearTimeout(this.refreshTimer);
+		this.refreshTimer = 0;
 		this.injectQueued = false;
 		this.marker.remove();
 		const view = this.view as unknown as Record<string, unknown>;
@@ -843,6 +867,15 @@ class TableReorderPatch extends Component {
 			}
 		}
 		this.onStopped?.();
+		// Unload the component so registerDomEvent listeners are removed.
+		// Without this, stopping a patch (e.g. on plugin reload) leaves its
+		// pointer handlers attached: orphaned handlers from a previous
+		// plugin version keep firing alongside the new ones.
+		try {
+			this.unload();
+		} catch {
+			/* already unloaded */
+		}
 	}
 
 	refresh(): void {
@@ -854,6 +887,27 @@ class TableReorderPatch extends Component {
 		} catch (error) {
 			console.warn("[bases-drag-reorder] table refresh failed", error);
 		}
+	}
+
+	/**
+	 * After persisting a reorder, let Bases' own data recompute (triggered
+	 * by our frontmatter/config writes) drive the next render, so we never
+	 * paint stale entry snapshots over just-edited cells. Falls back to a
+	 * manual refresh if no update arrives.
+	 */
+	private scheduleRefreshAfterCommit(): void {
+		const counter = this.updateCounter;
+		if (this.refreshTimer) this.win.clearTimeout(this.refreshTimer);
+		this.refreshTimer = this.win.setTimeout(() => {
+			this.refreshTimer = 0;
+			if (!this.stopped && this.updateCounter === counter) {
+				try {
+					this.wrappedUpdate();
+				} catch (error) {
+					console.warn("[bases-drag-reorder] delayed table refresh failed", error);
+				}
+			}
+		}, 1500);
 	}
 
 	private supportsInternals(): boolean {
@@ -1231,11 +1285,9 @@ class TableReorderPatch extends Component {
 		const plan = planGroupMove(displayed, source, target, after);
 		if (!plan) return;
 		this.pendingFocus = focusKey;
-		try {
-			this.view.clearSelectedCells?.();
-		} catch {
-			/* ignore */
-		}
+		// Deliberately do NOT call view.clearSelectedCells() here: despite
+		// the name it nulls out every property in the selected cell range,
+		// which erased a just-checked `now` checkbox on reorder.
 		try {
 			if (this.mode === "rank") {
 				this.optimistic.set(signatureOf(displayed.map(entryPath)), plan.newPaths);
@@ -1261,13 +1313,7 @@ class TableReorderPatch extends Component {
 			this.pendingFocus = null;
 			return;
 		}
-		if (!this.stopped) {
-			try {
-				this.wrappedUpdate();
-			} catch (error) {
-				console.warn("[bases-drag-reorder] re-render after reorder failed", error);
-			}
-		}
+		if (!this.stopped) this.scheduleRefreshAfterCommit();
 	}
 
 	private async resetGroup(groupIndex: number): Promise<void> {
@@ -1284,7 +1330,7 @@ class TableReorderPatch extends Component {
 			new Notice("Drag to Reorder: could not reset the order.", 5000);
 			return;
 		}
-		this.refresh();
+		this.scheduleRefreshAfterCommit();
 	}
 
 	private async resetAll(): Promise<void> {
@@ -1300,7 +1346,7 @@ class TableReorderPatch extends Component {
 			new Notice("Drag to Reorder: could not reset the order.", 5000);
 			return;
 		}
-		this.refresh();
+		this.scheduleRefreshAfterCommit();
 	}
 }
 
