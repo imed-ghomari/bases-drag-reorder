@@ -170,3 +170,84 @@ tr.bdr-row.bdr-dragging {
 .bdr-drop-marker[hidden] {
 	display: none;
 }
+
+/* ---------- built-in table: dedicated Move column mode ---------- */
+:root {
+	--bdr-move-col-width: 116px;
+}
+
+.bdr-col-mode .bases-td:not(.bdr-move-td),
+.bdr-col-mode .add-column-button {
+	margin-inline-start: var(--bdr-move-col-width);
+}
+
+.bdr-move-td {
+	inset-inline-start: 0px;
+	width: var(--bdr-move-col-width);
+	z-index: 6;
+	background: var(--background-primary);
+	border-inline-end: 1px solid var(--background-modifier-border);
+	display: flex;
+	align-items: center;
+	justify-content: center;
+}
+
+.bases-thead .bdr-move-td {
+	background: var(--bases-table-header-background, var(--background-primary-alt));
+	justify-content: flex-start;
+}
+
+.bdr-move-td .bdr-btn {
+	width: 28px;
+	height: 28px;
+}
+
+/* Compact (touch/narrow): grip only — arrows take too much space. */
+@media (max-width: 767px) {
+	:root {
+		--bdr-move-col-width: 44px;
+	}
+	.bdr-move-td .bdr-move-up,
+	.bdr-move-td .bdr-move-down,
+	.bdr-root .bdr-move-up,
+	.bdr-root .bdr-move-down {
+		display: none;
+	}
+	.bdr-move-col,
+	.bdr-move-cell {
+		width: 48px;
+		min-width: 48px;
+	}
+}
+
+body.is-mobile {
+	--bdr-move-col-width: 44px;
+}
+
+body.is-mobile .bdr-move-td .bdr-move-up,
+body.is-mobile .bdr-move-td .bdr-move-down,
+body.is-mobile .bdr-root .bdr-move-up,
+body.is-mobile .bdr-root .bdr-move-down {
+	display: none;
+}
+
+body.is-mobile .bdr-move-col,
+body.is-mobile .bdr-move-cell {
+	width: 48px;
+	min-width: 48px;
+}
+
+/* Frozen Move column in the dedicated view (native sticky cells). */
+.bdr-table .bdr-move-col {
+	position: sticky;
+	inset-inline-start: 0;
+	z-index: 3;
+}
+
+.bdr-table .bdr-move-cell {
+	position: sticky;
+	inset-inline-start: 0;
+	z-index: 2;
+	background: var(--background-primary);
+	border-inline-end: 1px solid var(--background-modifier-border);
+}

@@ -2,7 +2,7 @@
 
 An Obsidian community plugin that lets you reorder notes in [Bases](https://obsidian.md/bases) by dragging — like the "Move" column in the promo screenshot — in two ways:
 
-1. **Built-in Table view (primary)** — every row of the core Bases table gets a small **Move pill** (drag grip + ↑ / ↓ buttons) at its right edge. Hover a row (or always show it, in settings) and drag the grip onto another row, or use ↑ / ↓. You keep everything the native table does: editing cells, summaries, column resizing, sorting menus.
+1. **Built-in Table view (primary)** — every row of the core Bases table gets Move controls (drag grip + ↑ / ↓ buttons). Choose the style in settings: a **hover pill** at the row's right edge, an **always-visible pill**, or a **dedicated first “Move” column** (recommended on touch devices, where hover doesn't exist). The Move column stays **frozen** while scrolling horizontally, and on touch/narrow layouts it shrinks to grip-only (arrows hidden). Drag the grip onto another row, or use ↑ / ↓. You keep everything the native table does: editing cells, summaries, column resizing, sorting menus.
 2. **Dedicated view** — a real custom Bases view named **"Drag reorder table"** with a persistent **Move** first column (grip + ↑ / ↓), then your chosen properties, grouped exactly like the native table. Add it from the view selector (`+` → Drag reorder table) in any base.
 
 ## Grouping
@@ -54,7 +54,7 @@ Then enable **Drag to Reorder for Bases** under Settings → Community plugins.
 
 - **Built-in table: order storage** — rank property vs view-only.
 - **Rank property** — frontmatter key (default `rank`); the dedicated view can override per view.
-- **Move pill in built-in table** — on hover, or always visible.
+- **Move controls in built-in table** — `Hover pill`, `Always-visible pill`, or `Dedicated Move column` (a real first column in the native table; best for touch/mobile).
 - **Show up/down buttons** — keyboard/touch-friendly alternative to dragging (also: focus a grip and use `↑` / `↓` keys).
 
 ## Limitations

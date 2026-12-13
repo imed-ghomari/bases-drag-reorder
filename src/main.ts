@@ -31,12 +31,17 @@ samePathSet,
 
 const VIEW_TYPE_ID = "bases-drag-reorder";
 
+/** How the Move controls appear in the built-in Bases table. */
+type TableMoveStyle = "pill-hover" | "pill-always" | "column";
+
 interface BasesDragReorderSettings {
 	/** Default frontmatter property used to store manual order. */
 	rankProperty: string;
 	/** How the built-in table patch stores order. */
 	tableStorage: OrderMode;
-	/** Built-in table Move pill visibility. */
+	/** Built-in table Move controls: floating pill on hover/always, or a real first column. */
+	tableMoveStyle: TableMoveStyle;
+	/** @deprecated migrated into tableMoveStyle on load; kept in sync. */
 	pillVisibility: "hover" | "always";
 	/** Show the up/down buttons next to the grip. */
 	showArrows: boolean;
@@ -45,9 +50,27 @@ interface BasesDragReorderSettings {
 const DEFAULT_SETTINGS: BasesDragReorderSettings = {
 	rankProperty: DEFAULT_RANK_PROPERTY,
 	tableStorage: "rank",
+	tableMoveStyle: "pill-hover",
 	pillVisibility: "hover",
 	showArrows: true,
 };
+
+/** Width reserved for the injected Move column in the built-in table. */
+const MOVE_COL_WIDTH = 116;
+/** Compact width on touch/narrow layouts: grip only, arrows hidden via CSS. */
+const MOVE_COL_WIDTH_COMPACT = 44;
+
+/**
+ * Current Move column width. Mirrors the CSS: compact on mobile
+ * (body.is-mobile) or narrow windows, where the ↑/↓ buttons are hidden.
+ */
+function moveColWidth(doc: Document): number {
+	const win = doc.defaultView;
+	const compact =
+		doc.body?.classList.contains("is-mobile") ||
+		(win?.matchMedia("(max-width: 767px)").matches ?? false);
+	return compact ? MOVE_COL_WIDTH_COMPACT : MOVE_COL_WIDTH;
+}
 
 // ---------------------------------------------------------------------------
 // Small shared helpers
@@ -801,7 +824,7 @@ class TableReorderPatch extends Component {
 		}
 		this.applyOrder();
 		this.originalUpdateFn.apply(this.view);
-		this.injectPills();
+		this.injectControls();
 	};
 
 	private wrappedUnload = (): void => {
@@ -827,6 +850,11 @@ class TableReorderPatch extends Component {
 				console.warn("[bases-drag-reorder] initial table render patch failed", error);
 			}
 		}
+		// Lazily created views may not have rendered (or finished layout)
+		// when we attach; retry shortly after, and on scroll (virtual
+		// tables render rows as they scroll into view).
+		this.win.setTimeout(() => this.scheduleInject(), 350);
+		this.win.setTimeout(() => this.scheduleInject(), 1200);
 	}
 
 	onunload(): void {
@@ -850,8 +878,13 @@ class TableReorderPatch extends Component {
 		if (view.onDataUpdated === this.wrappedUpdate) view.onDataUpdated = this.originalUpdateFn;
 		if (view.onunload === this.wrappedUnload) view.onunload = this.originalUnloadFn;
 		try {
-			this.view.containerEl.classList.remove("bdr-pills-always");
-			this.view.containerEl.querySelectorAll(".bdr-pill").forEach((el) => el.remove());
+			this.restoreColumnWidths();
+			for (const el of new Set([this.view.containerEl, this.scopeEl])) {
+				el.classList.remove("bdr-pills-always", "bdr-col-mode");
+			}
+			this.scopeEl
+				.querySelectorAll(".bdr-pill, .bdr-move-td")
+				.forEach((el) => el.remove());
 		} catch {
 			/* container may already be detached */
 		}
@@ -883,7 +916,7 @@ class TableReorderPatch extends Component {
 		try {
 			this.applyOrder();
 			this.originalUpdateFn.apply(this.view);
-			this.injectPills();
+			this.injectControls();
 		} catch (error) {
 			console.warn("[bases-drag-reorder] table refresh failed", error);
 		}
@@ -1017,7 +1050,115 @@ class TableReorderPatch extends Component {
 		return { grip, up, down };
 	}
 
-	private injectPills(): void {
+	private get moveStyle(): TableMoveStyle {
+		return this.plugin.settings.tableMoveStyle ?? "pill-hover";
+	}
+
+	/**
+	 * The element that contains both the sticky thead and the table
+	 * container. (view.containerEl is only the table container; the thead
+	 * is a sibling under view.scrollEl.)
+	 */
+	private get scopeEl(): HTMLElement {
+		const scroll = this.view.scrollEl;
+		return scroll && scroll.contains(this.view.containerEl) ? scroll : this.view.containerEl;
+	}
+
+	/** Widen thead/container by the Move column width so shifted cells fit. */
+	private widenForColumn(): void {
+		const scope = this.scopeEl;
+		const targets = [
+			scope.querySelector(".bases-thead"),
+			...Array.from(scope.querySelectorAll(".bases-table-container")),
+		].filter((el): el is HTMLElement => !!el);
+		const colWidth = moveColWidth(this.doc);
+		for (const el of targets) {
+			if (!el.classList.contains("bdr-col-widened")) {
+				const raw = el.style.width;
+				const parsed = parseFloat(raw);
+				const base = Number.isFinite(parsed) ? parsed : el.offsetWidth;
+				if (!Number.isFinite(base) || base <= 0) continue;
+				el.dataset.bdrNativeWidth = raw;
+				el.dataset.bdrNativeBase = String(base);
+				el.dataset.bdrColWidth = String(colWidth);
+				el.style.width = `${base + colWidth}px`;
+				el.classList.add("bdr-col-widened");
+			} else {
+				const base = parseFloat(el.dataset.bdrNativeBase ?? "");
+				const prevWidth = parseFloat(el.dataset.bdrColWidth ?? "") || colWidth;
+				const current = parseFloat(el.style.width);
+				if (!Number.isFinite(base) || !Number.isFinite(current)) continue;
+				if (current === base + prevWidth) {
+					// Native width unchanged; only the column width may have
+					// changed (rotation / resize across the compact breakpoint).
+					if (colWidth !== prevWidth) {
+						el.dataset.bdrColWidth = String(colWidth);
+						el.style.width = `${base + colWidth}px`;
+					}
+				} else {
+					// Native layout changed the width underneath us: re-widen from the new base.
+					el.dataset.bdrNativeWidth = el.style.width;
+					el.dataset.bdrNativeBase = String(current);
+					el.dataset.bdrColWidth = String(colWidth);
+					el.style.width = `${current + colWidth}px`;
+				}
+			}
+		}
+	}
+
+	private restoreColumnWidths(): void {
+		const scope = this.scopeEl;
+		scope.querySelectorAll(".bdr-col-widened").forEach((el) => {
+			const node = el as HTMLElement;
+			node.style.width = node.dataset.bdrNativeWidth ?? "";
+			delete node.dataset.bdrNativeWidth;
+			delete node.dataset.bdrNativeBase;
+			delete node.dataset.bdrColWidth;
+			node.classList.remove("bdr-col-widened");
+		});
+	}
+
+	/** Keep the Move column frozen at the inline-start edge while the table scrolls horizontally. */
+	private updateFrozenColumn(): void {
+		if (this.moveStyle !== "column") return;
+		const scroller = this.view.scrollEl;
+		if (!scroller) return;
+		const offset = Math.abs(scroller.scrollLeft);
+		this.scopeEl.querySelectorAll(".bdr-move-td").forEach((el) => {
+			(el as HTMLElement).style.setProperty("inset-inline-start", `${offset}px`);
+		});
+	}
+
+	private injectMoveHeader(): void {
+		const thead = this.scopeEl.querySelector(".bases-thead");
+		if (!thead) return;
+		const existing = thead.querySelector(":scope > .bdr-move-td") as HTMLElement | null;
+		if (existing) {
+			existing.style.width = `${moveColWidth(this.doc)}px`;
+			return;
+		}
+		const th = this.doc.createElement("div");
+		th.className = "bases-td bdr-move-td bdr-move-th";
+		th.style.setProperty("inset-inline-start", "0px");
+		th.style.width = `${moveColWidth(this.doc)}px`;
+		const header = this.doc.createElement("div");
+		header.className = "bases-table-header";
+		const label = this.doc.createElement("div");
+		label.className = "bases-table-header-label";
+		const name = this.doc.createElement("div");
+		name.className = "bases-table-header-name";
+		name.textContent = "Move";
+		label.appendChild(name);
+		header.appendChild(label);
+		th.appendChild(header);
+		thead.insertBefore(th, thead.firstChild);
+	}
+
+	private controlsElFor(el: Element): HTMLElement | null {
+		return (el.closest(".bdr-pill") || el.closest(".bdr-move-td")) as HTMLElement | null;
+	}
+
+	private injectControls(): void {
 		if (this.stopped) return;
 		if (!this.supportsInternals()) {
 			if (!this.warnedUnsupported) {
@@ -1031,36 +1172,81 @@ class TableReorderPatch extends Component {
 		if (this.mode === "view" && !this.isViewWritable()) return;
 
 		const container = this.view.containerEl;
-		container.classList.toggle("bdr-pills-always", this.plugin.settings.pillVisibility === "always");
+		const scope = this.scopeEl;
+		const style = this.moveStyle;
+		const columnMode = style === "column";
+		for (const el of new Set([container, scope])) {
+			el.classList.toggle("bdr-col-mode", columnMode);
+			el.classList.toggle("bdr-pills-always", style === "pill-always");
+		}
+		if (columnMode) {
+			this.widenForColumn();
+		} else {
+			this.restoreColumnWidths();
+		}
+		// Remove artifacts of the other mode.
+		scope
+			.querySelectorAll(columnMode ? ".bdr-pill" : ".bdr-move-td")
+			.forEach((el) => el.remove());
+
 		const rowElements = new Set((this.view.rows ?? []).map((r) => r.el));
-		container.querySelectorAll(".bdr-pill").forEach((pill) => {
-			const row = pill.parentElement;
-			if (!row || !rowElements.has(row as HTMLElement)) pill.remove();
-		});
+		scope
+			.querySelectorAll(columnMode ? ".bdr-move-td" : ".bdr-pill")
+			.forEach((controls) => {
+				if (controls.classList.contains("bdr-move-th")) return;
+				const row = controls.parentElement;
+				if (!row || !rowElements.has(row as HTMLElement)) controls.remove();
+			});
+
+		if (columnMode) this.injectMoveHeader();
 
 		for (const item of this.view.rows ?? []) {
 			const rowEl = item.el;
 			if (!rowEl.isConnected) continue;
 			const groupIndex = this.findGroupIndex(rowEl);
 			if (groupIndex < 0) continue;
-			let pill = rowEl.querySelector(":scope > .bdr-pill") as HTMLElement | null;
-			if (!pill) {
-				pill = this.doc.createElement("div");
-				pill.className = "bdr-pill";
-				rowEl.appendChild(pill);
-			} else if (rowEl.lastElementChild !== pill) {
-				rowEl.appendChild(pill);
+			let controlsHost: HTMLElement;
+			let buttonHost: HTMLElement;
+			if (columnMode) {
+				let cell = rowEl.querySelector(":scope > .bdr-move-td") as HTMLElement | null;
+				if (!cell) {
+					cell = this.doc.createElement("div");
+					cell.className = "bases-td bdr-move-td";
+					cell.style.setProperty("inset-inline-start", "0px");
+					rowEl.insertBefore(cell, rowEl.firstChild);
+				}
+				cell.style.width = `${moveColWidth(this.doc)}px`;
+				let wrap = cell.querySelector(":scope > .bdr-move-controls") as HTMLElement | null;
+				if (!wrap) {
+					wrap = this.doc.createElement("div");
+					wrap.className = "bdr-move-controls";
+					cell.appendChild(wrap);
+				}
+				controlsHost = cell;
+				buttonHost = wrap;
+			} else {
+				let pill = rowEl.querySelector(":scope > .bdr-pill") as HTMLElement | null;
+				if (!pill) {
+					pill = this.doc.createElement("div");
+					pill.className = "bdr-pill";
+					rowEl.appendChild(pill);
+				} else if (rowEl.lastElementChild !== pill) {
+					rowEl.appendChild(pill);
+				}
+				controlsHost = pill;
+				buttonHost = pill;
 			}
-			pill.dataset.path = item.entry.file.path;
-			pill.dataset.group = String(groupIndex);
-			const { grip, up, down } = this.ensurePillButtons(pill);
+			controlsHost.dataset.path = item.entry.file.path;
+			controlsHost.dataset.group = String(groupIndex);
+			const { grip, up, down } = this.ensurePillButtons(buttonHost);
 			const groupEntries = this.view.data?.groupedData?.[groupIndex]?.entries ?? [];
 			const index = groupEntries.findIndex((e) => e.file.path === item.entry.file.path);
 			if (up) up.disabled = index <= 0;
 			if (down) down.disabled = index < 0 || index >= groupEntries.length - 1;
 			grip.setAttribute("aria-label", `Drag to reorder ${item.entry.file.basename}`);
-			if (this.pendingFocus) this.maybeRestoreFocus(pill, item.entry.file.path);
+			if (this.pendingFocus) this.maybeRestoreFocus(controlsHost, item.entry.file.path);
 		}
+		if (columnMode) this.updateFrozenColumn();
 	}
 
 	private maybeRestoreFocus(pill: HTMLElement, path: string): void {
@@ -1081,7 +1267,7 @@ class TableReorderPatch extends Component {
 		this.injectRaf = this.win.requestAnimationFrame(() => {
 			this.injectQueued = false;
 			this.injectRaf = 0;
-			this.injectPills();
+			this.injectControls();
 		});
 	}
 
@@ -1089,10 +1275,17 @@ class TableReorderPatch extends Component {
 		const container = this.view.containerEl;
 		const win = this.win;
 
+		const scrollTarget = this.view.scrollEl ?? container;
+		this.registerDomEvent(scrollTarget, "scroll", () => {
+			this.updateFrozenColumn();
+			if (!this.drag) this.scheduleInject();
+		});
+		this.registerDomEvent(win, "resize", () => this.scheduleInject());
+
 		this.registerDomEvent(container, "pointerdown", (ev: PointerEvent) => {
 			const grip = (ev.target as HTMLElement | null)?.closest?.(".bdr-grip") as HTMLElement | null;
 			if (!grip || !container.contains(grip) || ev.button !== 0) return;
-			const pill = grip.closest(".bdr-pill") as HTMLElement | null;
+			const pill = this.controlsElFor(grip);
 			const located = pill ? this.locateRow(pill) : null;
 			if (!located) return;
 			ev.preventDefault();
@@ -1128,7 +1321,8 @@ class TableReorderPatch extends Component {
 			const up = target.closest(".bdr-move-up") as HTMLElement | null;
 			const down = target.closest(".bdr-move-down") as HTMLElement | null;
 			if (!up && !down) return;
-			const pill = (up ?? down)?.closest(".bdr-pill") as HTMLElement | null;
+			const button = up ?? down;
+			const pill = button ? this.controlsElFor(button) : null;
 			const located = pill ? this.locateRow(pill) : null;
 			if (!located) return;
 			ev.preventDefault();
@@ -1138,7 +1332,7 @@ class TableReorderPatch extends Component {
 		this.registerDomEvent(container, "keydown", (ev: KeyboardEvent) => {
 			const grip = (ev.target as HTMLElement | null)?.closest?.(".bdr-grip") as HTMLElement | null;
 			if (!grip || !["ArrowUp", "ArrowDown"].includes(ev.key)) return;
-			const pill = grip.closest(".bdr-pill") as HTMLElement | null;
+			const pill = this.controlsElFor(grip);
 			const located = pill ? this.locateRow(pill) : null;
 			if (!located) return;
 			ev.preventDefault();
@@ -1152,7 +1346,9 @@ class TableReorderPatch extends Component {
 		});
 
 		this.registerDomEvent(container, "contextmenu", (ev: MouseEvent) => {
-			const pill = (ev.target as HTMLElement | null)?.closest?.(".bdr-pill") as HTMLElement | null;
+			const target = ev.target as HTMLElement | null;
+			if (!target) return;
+			const pill = this.controlsElFor(target);
 			if (!pill || !container.contains(pill)) return;
 			const located = this.locateRow(pill);
 			if (!located) return;
@@ -1441,15 +1637,19 @@ class BasesDragReorderSettingTab extends PluginSettingTab {
 			);
 
 		new Setting(containerEl)
-			.setName("Move pill in built-in table")
-			.setDesc("Show the grip/↑/↓ pill on every row, or only while hovering a row. The pill sits at the right edge of the row.")
+			.setName("Move controls in built-in table")
+			.setDesc(
+				"Hover pill: grip/↑/↓ appear at the right edge of the hovered row (desktop). Always-visible pill: same pill on every row. Dedicated column: a real first “Move” column with grip/↑/↓ in every row — best on touch devices, where there is no hover."
+			)
 			.addDropdown((dropdown) =>
 				dropdown
-					.addOption("hover", "On row hover")
-					.addOption("always", "Always visible")
-					.setValue(this.plugin.settings.pillVisibility)
+					.addOption("pill-hover", "Hover pill")
+					.addOption("pill-always", "Always-visible pill")
+					.addOption("column", "Dedicated Move column")
+					.setValue(this.plugin.settings.tableMoveStyle)
 					.onChange(async (value) => {
-						this.plugin.settings.pillVisibility = value === "always" ? "always" : "hover";
+						this.plugin.settings.tableMoveStyle =
+							value === "pill-always" || value === "column" ? value : "pill-hover";
 						await this.plugin.saveSettings();
 					})
 			);
@@ -1506,9 +1706,13 @@ export default class BasesDragReorderPlugin extends Plugin {
 		if (this.settings.tableStorage !== "view" && this.settings.tableStorage !== "rank") {
 			this.settings.tableStorage = DEFAULT_SETTINGS.tableStorage;
 		}
-		if (this.settings.pillVisibility !== "always" && this.settings.pillVisibility !== "hover") {
-			this.settings.pillVisibility = DEFAULT_SETTINGS.pillVisibility;
+		const validStyles: TableMoveStyle[] = ["pill-hover", "pill-always", "column"];
+		if (!validStyles.includes(this.settings.tableMoveStyle)) {
+			// Migrate the pre-1.1 pillVisibility setting.
+			this.settings.tableMoveStyle =
+				data?.pillVisibility === "always" ? "pill-always" : "pill-hover";
 		}
+		this.settings.pillVisibility = this.settings.tableMoveStyle === "pill-always" ? "always" : "hover";
 	}
 
 	async saveSettings(): Promise<void> {
