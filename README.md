@@ -25,6 +25,15 @@ Two modes (the dedicated view has its own per-view setting; the built-in table u
 
 Notes without a rank yet appear after ranked ones, in the view's configured sort order, until their group is first reordered.
 
+### Manual order and sorting
+
+Manual order works like a real Bases sort, instead of silently replacing the view's sort:
+
+- **Rank property mode** — the first time you reorder a view that already has a sort, the plugin warns you and adds the rank property as the first sort key (ascending). Your existing sort stays after it as a tie-breaker. Remove the rank sort in the view's sort menu to return to normal sorting.
+- **View only mode** — the first time you reorder a view that already has a sort, the plugin warns you and removes the view's current sort, because the saved view order is the order. Add any sort again to return to normal sorting.
+- A view with a sort that is not the manual order keeps sorting normally; the plugin does not override it.
+- **Reset manual order** also removes the rank sort that manual order added.
+
 ## Example `.base`
 
 ```yaml

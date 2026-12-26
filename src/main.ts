@@ -17,11 +17,15 @@ import {
 	DEFAULT_RANK_PROPERTY,
 	OrderMode,
 	VIEW_ORDER_KEY,
+	ViewSort,
+	isManualOrderActive,
 	movePath,
 	pathsEqual,
+	planSortForManualOrder,
 	rankForIndex,
 	rankPropertyId,
-samePathSet,
+	removeRankFromSorts,
+	samePathSet,
 	sanitizeRankProperty,
 	signatureOf,
 	sortByRank,
@@ -102,6 +106,83 @@ function entryRank(entry: BasesEntry, rankProp: string): number {
 function savedViewOrder(config: { get: (key: string) => unknown }): string[] {
 	const value = config.get(VIEW_ORDER_KEY);
 	return Array.isArray(value) ? value.filter((p): p is string => typeof p === "string") : [];
+}
+
+type SortAwareConfig = {
+	get?: (key: string) => unknown;
+	getSort?: () => unknown;
+	set: (key: string, value: unknown) => void;
+};
+
+/** Read the view's Bases sort list from the public API, with a config fallback. */
+function viewSortsOf(config: SortAwareConfig): ViewSort[] {
+	let raw: unknown;
+	try {
+		if (typeof config.getSort === "function") raw = config.getSort();
+	} catch {
+		raw = undefined;
+	}
+	if (!Array.isArray(raw) && typeof config.get === "function") {
+		try {
+			raw = config.get("sort");
+		} catch {
+			raw = undefined;
+		}
+	}
+	if (!Array.isArray(raw)) return [];
+	const sorts: ViewSort[] = [];
+	for (const item of raw) {
+		if (!item || typeof item !== "object") continue;
+		const record = item as { property?: unknown; direction?: unknown };
+		if (typeof record.property !== "string" || !record.property) continue;
+		sorts.push({
+			property: record.property,
+			direction: typeof record.direction === "string" ? record.direction : "ASC",
+		});
+	}
+	return sorts;
+}
+
+/**
+ * Make manual order work like a real Bases sort before the first reorder.
+ * Rank mode puts the rank property first and keeps existing sorts as
+ * tie-breakers. View mode removes the existing sort because the saved view
+ * order is the order. The user is warned whenever an existing sort changes.
+ */
+function applyManualSortToView(config: SortAwareConfig, mode: OrderMode, rankProp: string): void {
+	const sorts = viewSortsOf(config);
+	const plan = planSortForManualOrder(mode, sorts, rankPropertyId(rankProp));
+	if (plan.action === "none") return;
+
+	try {
+		config.set("sort", plan.nextSort);
+	} catch (error) {
+		console.warn("[bases-drag-reorder] could not update the view sort", error);
+		return;
+	}
+
+	if (plan.action === "add-rank-sort" && sorts.length > 0) {
+		new Notice(
+			`Manual order uses the “${rankProp}” property. Sorting this view now puts ${rankProp} first, so manual order works together with sorting. Your existing sort stays as a tie-breaker. Remove the ${rankProp} sort in the view's sort menu to return to normal sorting.`,
+			12000
+		);
+	} else if (plan.action === "clear-sort") {
+		new Notice(
+			"Manual order is stored in this view only. The view's current sort was removed so the manual order can show. Add a sort again from the view's sort menu to return to normal sorting.",
+			12000
+		);
+	}
+}
+
+/** Reset manual order: remove the rank sort that manual order added, if any. */
+function removeManualRankSort(config: SortAwareConfig, rankProp: string): void {
+	const next = removeRankFromSorts(viewSortsOf(config), rankPropertyId(rankProp));
+	if (!next) return;
+	try {
+		config.set("sort", next.length > 0 ? next : null);
+	} catch (error) {
+		console.warn("[bases-drag-reorder] could not reset the view sort", error);
+	}
 }
 
 function planGroupMove(
@@ -304,6 +385,14 @@ class DragReorderView extends BasesView {
 		return sanitizeRankProperty(raw);
 	}
 
+	private get manualOrderActive(): boolean {
+		return isManualOrderActive(
+			this.mode,
+			viewSortsOf(this.config as SortAwareConfig),
+			rankPropertyId(this.rankProp)
+		);
+	}
+
 	private get showArrows(): boolean {
 		const value = this.config.get("showArrows");
 		return typeof value === "boolean" ? value : this.plugin.settings.showArrows;
@@ -481,6 +570,7 @@ class DragReorderView extends BasesView {
 	private displayedEntries(groupIndex: number): BasesEntry[] {
 		const group = this.data?.groupedData?.[groupIndex];
 		if (!group) return [];
+		if (!this.manualOrderActive) return group.entries;
 		const sig = signatureOf(group.entries.map(entryPath));
 		return sortGroupEntries(group.entries, this.mode, this.rankProp, this.config, this.optimistic.get(sig));
 	}
@@ -511,21 +601,24 @@ class DragReorderView extends BasesView {
 
 		const columns = this.columns();
 		const showArrows = this.showArrows;
+		const manualActive = this.manualOrderActive;
 
 		groups.forEach((group, groupIndex) => {
 			const sig = signatureOf(group.entries.map(entryPath));
 			const optimisticPaths = this.optimistic.get(sig);
-			if (optimisticPaths && mode === "rank") {
+			if (manualActive && optimisticPaths && mode === "rank") {
 				const byRank = sortByRank(group.entries, (e) => entryRank(e, rankProp)).map(entryPath);
 				if (pathsEqual(byRank, optimisticPaths)) this.optimistic.delete(sig);
 			}
-			const entries = sortGroupEntries(
-				group.entries,
-				mode,
-				rankProp,
-				this.config,
-				this.optimistic.get(sig)
-			);
+			const entries = manualActive
+				? sortGroupEntries(
+					group.entries,
+					mode,
+					rankProp,
+					this.config,
+					this.optimistic.get(sig)
+				)
+				: group.entries;
 			if (entries.length === 0) return;
 
 			const section = root.createDiv({ cls: "bdr-group" });
@@ -721,6 +814,7 @@ class DragReorderView extends BasesView {
 			if (this.mode === "rank") {
 				this.optimistic.set(signatureOf(displayed.map(entryPath)), plan.newPaths);
 			}
+			applyManualSortToView(this.config as SortAwareConfig, this.mode, this.rankProp);
 			await persistGroupOrder({
 				app: this.app,
 				mode: this.mode,
@@ -743,6 +837,7 @@ class DragReorderView extends BasesView {
 				const entries = this.displayedEntries(groupIndex);
 				this.optimistic.delete(signatureOf(entries.map(entryPath)));
 				await clearRanks(this.app, entries, this.rankProp);
+				removeManualRankSort(this.config as SortAwareConfig, this.rankProp);
 			} else {
 				this.config.set(VIEW_ORDER_KEY, null);
 			}
@@ -758,6 +853,7 @@ class DragReorderView extends BasesView {
 			if (this.mode === "rank") {
 				this.optimistic.clear();
 				await clearRanks(this.app, this.data?.data ?? [], this.rankProp);
+				removeManualRankSort(this.config as SortAwareConfig, this.rankProp);
 			} else {
 				this.config.set(VIEW_ORDER_KEY, null);
 			}
@@ -780,6 +876,7 @@ interface InternalTableView {
 	config: {
 		type?: string;
 		get: (key: string) => unknown;
+		getSort?: () => unknown;
 		set: (key: string, value: unknown) => void;
 		query?: { file?: { extension?: string }; saveFn?: unknown };
 	};
@@ -1044,10 +1141,26 @@ class TableReorderPatch extends Component {
 		return sanitizeRankProperty(this.plugin.settings.rankProperty);
 	}
 
+	private get manualOrderActive(): boolean {
+		return isManualOrderActive(
+			this.mode,
+			viewSortsOf(this.view.config),
+			rankPropertyId(this.rankProp)
+		);
+	}
+
 	private applyOrder(): void {
 		if (!this.supportsInternals()) return;
 		if (this.mode === "view" && !this.isViewWritable()) return;
 		const groups = this.view.data?.groupedData ?? [];
+		if (!this.manualOrderActive) {
+			// The view has its own Bases sort that is not the manual order:
+			// keep the native sorted order so sorting keeps working.
+			for (const group of groups) {
+				this.baselines.delete(group as unknown as object);
+			}
+			return;
+		}
 		for (const group of groups) {
 			const baseline = this.baselines.get(group as unknown as object) ?? group.entries;
 			this.baselines.set(group as unknown as object, baseline);
@@ -1636,6 +1749,7 @@ class TableReorderPatch extends Component {
 				);
 				return;
 			}
+			applyManualSortToView(this.view.config, this.mode, this.rankProp);
 			await persistGroupOrder({
 				app: this.plugin.app,
 				mode: this.mode,
@@ -1660,6 +1774,7 @@ class TableReorderPatch extends Component {
 				const entries = this.view.data?.groupedData?.[groupIndex]?.entries ?? [];
 				this.optimistic.delete(signatureOf(entries.map(entryPath)));
 				await clearRanks(this.plugin.app, entries, this.rankProp);
+				removeManualRankSort(this.view.config, this.rankProp);
 			} else {
 				this.view.config.set(VIEW_ORDER_KEY, null);
 			}
@@ -1676,6 +1791,7 @@ class TableReorderPatch extends Component {
 			if (this.mode === "rank") {
 				this.optimistic.clear();
 				await clearRanks(this.plugin.app, this.view.data?.data ?? [], this.rankProp);
+				removeManualRankSort(this.view.config, this.rankProp);
 			} else {
 				this.view.config.set(VIEW_ORDER_KEY, null);
 			}

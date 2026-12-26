@@ -4,6 +4,73 @@
 
 export type OrderMode = "rank" | "view";
 
+export interface ViewSort {
+	property: string;
+	direction?: string;
+}
+
+export type SortReconcileAction = "none" | "add-rank-sort" | "clear-sort";
+
+/** Compare property ids while ignoring the optional `note.` prefix. */
+function isRankProperty(property: string, rankId: string): boolean {
+	const normalize = (value: string) => value.trim().replace(/^note\./, "");
+	return normalize(property) === normalize(rankId);
+}
+
+/**
+ * A manual reorder is applied like a real Bases sort:
+ * - rank mode: the rank property leads the view's sort (ascending), and any
+ *   existing sorts stay as tie-breakers after it.
+ * - view mode: the saved view order replaces a configured sort, so that sort
+ *   is cleared.
+ * Returns "none" when the view sort already matches manual order.
+ */
+export function planSortForManualOrder(
+	mode: OrderMode,
+	sorts: ViewSort[],
+	rankId: string
+): { action: SortReconcileAction; nextSort: ViewSort[] | null } {
+	if (mode === "rank") {
+		const first = sorts[0];
+		if (first && isRankProperty(first.property, rankId) && (first.direction ?? "ASC").toUpperCase() !== "DESC") {
+			return { action: "none", nextSort: null };
+		}
+		return {
+			action: "add-rank-sort",
+			nextSort: [
+				{ property: rankId, direction: "ASC" },
+				...sorts.filter((sort) => sort && !isRankProperty(sort.property, rankId)),
+			],
+		};
+	}
+	if (sorts.length === 0) return { action: "none", nextSort: null };
+	return { action: "clear-sort", nextSort: null };
+}
+
+/**
+ * True when the manual order should be shown instead of a native Bases sort.
+ * No configured sort means manual order (or the default order when no ranks
+ * exist yet). A configured sort wins, so normal sorting always works again.
+ */
+export function isManualOrderActive(
+	mode: OrderMode,
+	sorts: ViewSort[],
+	rankId: string
+): boolean {
+	if (mode === "rank") {
+		const first = sorts[0];
+		if (!first) return true;
+		return isRankProperty(first.property, rankId) && (first.direction ?? "ASC").toUpperCase() !== "DESC";
+	}
+	return sorts.length === 0;
+}
+
+/** Remove the rank property from a sort list. Returns null when nothing changes. */
+export function removeRankFromSorts(sorts: ViewSort[], rankId: string): ViewSort[] | null {
+	if (!sorts.some((sort) => isRankProperty(sort.property, rankId))) return null;
+	return sorts.filter((sort) => !isRankProperty(sort.property, rankId));
+}
+
 export const RANK_STEP = 10;
 export const DEFAULT_RANK_PROPERTY = "rank";
 export const VIEW_ORDER_KEY = "basesDragReorderOrder";
